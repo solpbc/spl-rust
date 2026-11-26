@@ -3032,6 +3032,141 @@ async fn journal_bridge_selected_streaming_head_preserves_length_without_body() 
     server.abort();
 }
 
+fn export_download_stream_policy() -> BridgePolicy {
+    BridgePolicy {
+        capability_gate: CapabilityGate::Disabled,
+        stream_response: Arc::new(|head| head.path() == "/downloads/archive"),
+        ..BridgePolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn journal_bridge_preserves_export_download_range_headers() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(export_download_stream_policy()).await;
+    let port = handle.port();
+
+    let partial = tokio::spawn(raw_bridge_request(
+        port,
+        "GET",
+        "/downloads/archive",
+        Some(loopback_host(port)),
+        None,
+        &[
+            ("Range", "bytes=4294967296-4294967303"),
+            ("If-Range", "\"deadbeef\""),
+        ],
+        b"",
+    ));
+    let request = server.next_request().await;
+    let request_text = String::from_utf8_lossy(&request.bytes).to_ascii_lowercase();
+    assert!(request_text.contains("range: bytes=4294967296-4294967303\r\n"));
+    assert!(request_text.contains("if-range: \"deadbeef\"\r\n"));
+    server.send_stream_head(
+        request.stream_id,
+        "206 Partial Content",
+        &[
+            ("Content-Type", "application/zip"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"journal-export-2026-11-26.zip\"",
+            ),
+            ("Accept-Ranges", "bytes"),
+            ("ETag", "\"deadbeef\""),
+            ("Content-Range", "bytes 4294967296-4294967303/300000000000"),
+            ("Content-Length", "8"),
+            ("Cache-Control", "no-store"),
+        ],
+    );
+    server.send_body(request.stream_id, b"PK\x03\x04abcd");
+    server.close_stream(request.stream_id);
+
+    let partial = partial.await.unwrap();
+    assert_eq!(response_status(&partial), 206);
+    let head = response_head(&partial);
+    assert!(response_text(&partial).starts_with("HTTP/1.1 206 Partial Content\r\n"));
+    assert!(head.contains(
+        "content-disposition: attachment; filename=\"journal-export-2026-11-26.zip\"\r\n"
+    ));
+    assert!(head.contains("accept-ranges: bytes\r\n"));
+    assert!(head.contains("etag: \"deadbeef\"\r\n"));
+    assert!(head.contains("content-range: bytes 4294967296-4294967303/300000000000\r\n"));
+    assert!(head.contains("content-length: 8\r\n"));
+    assert_eq!(response_body(&partial), "PK\x03\x04abcd");
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_preserves_large_head_and_416_range_not_satisfiable() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(export_download_stream_policy()).await;
+    let port = handle.port();
+
+    let large_head = tokio::spawn(raw_bridge_request(
+        port,
+        "HEAD",
+        "/downloads/archive",
+        Some(loopback_host(port)),
+        None,
+        &[],
+        b"",
+    ));
+    let request = server.next_request().await;
+    server.send_stream_head(
+        request.stream_id,
+        "200 OK",
+        &[
+            ("Content-Type", "application/zip"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"journal-export-2026-11-26.zip\"",
+            ),
+            ("Accept-Ranges", "bytes"),
+            ("ETag", "\"deadbeef\""),
+            ("Content-Length", "300000000000"),
+        ],
+    );
+    server.close_stream(request.stream_id);
+
+    let large_head = large_head.await.unwrap();
+    assert_eq!(response_status(&large_head), 200);
+    assert_eq!(response_body(&large_head), "");
+    assert!(response_head(&large_head).contains("content-length: 300000000000\r\n"));
+    assert!(response_head(&large_head).contains(
+        "content-disposition: attachment; filename=\"journal-export-2026-11-26.zip\"\r\n"
+    ));
+
+    let unsatisfiable = tokio::spawn(raw_bridge_request(
+        port,
+        "GET",
+        "/downloads/archive",
+        Some(loopback_host(port)),
+        None,
+        &[("Range", "bytes=300000000000-")],
+        b"",
+    ));
+    let request = server.next_request().await;
+    server.send_stream_head(
+        request.stream_id,
+        "416 Range Not Satisfiable",
+        &[
+            ("Content-Range", "bytes */300000000000"),
+            ("Content-Length", "0"),
+        ],
+    );
+    server.close_stream(request.stream_id);
+
+    let unsatisfiable = unsatisfiable.await.unwrap();
+    assert_eq!(response_status(&unsatisfiable), 416);
+    assert!(response_text(&unsatisfiable).starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"));
+    assert!(response_head(&unsatisfiable).contains("content-range: bytes */300000000000\r\n"));
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
 fn media_stream_policy() -> BridgePolicy {
     BridgePolicy {
         capability_gate: CapabilityGate::Disabled,

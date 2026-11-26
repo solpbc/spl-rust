@@ -1167,9 +1167,9 @@ struct ResponseForwarder<'a> {
     body: Vec<u8>,
     head_written: bool,
     /// Body length a streamed response declared to the local caller.
-    declared_len: Option<usize>,
+    declared_len: Option<u64>,
     /// Body bytes a streamed response with a declared length has received.
-    received_len: usize,
+    received_len: u64,
     /// The final declared byte, written only once the journal ends the stream
     /// cleanly, so an early or overlong end always leaves the body short.
     held_last: Option<u8>,
@@ -1318,7 +1318,7 @@ impl<'a> ResponseForwarder<'a> {
         }
         let mut writable = bytes;
         if let Some(declared) = self.declared_len {
-            let received = self.received_len.saturating_add(bytes.len());
+            let received = self.received_len.saturating_add(bytes.len() as u64);
             if received > declared {
                 // More body than the journal declared. Never write past the
                 // declared length, and never write the held final byte, so
@@ -1403,7 +1403,7 @@ impl<'a> ResponseForwarder<'a> {
         };
         if self.request_head.method != "HEAD"
             && upstream_content_length(&head.headers)
-                .is_some_and(|declared| declared != self.body.len())
+                .is_some_and(|declared| declared != self.body.len() as u64)
         {
             log_upstream_io_failure();
             let _ = until_shutdown(
@@ -1425,9 +1425,9 @@ impl<'a> ResponseForwarder<'a> {
             self.body.as_slice()
         };
         let content_length = if self.request_head.method == "HEAD" {
-            upstream_content_length(&head.headers).unwrap_or(body.len())
+            upstream_content_length(&head.headers).unwrap_or(body.len() as u64)
         } else {
-            body.len()
+            body.len() as u64
         };
         let write_result = until_shutdown(
             shutdown,
@@ -1722,7 +1722,7 @@ async fn write_upstream_response<W>(
     status: u16,
     headers: &[(String, String)],
     body: &[u8],
-    content_length: Option<usize>,
+    content_length: Option<u64>,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1758,18 +1758,18 @@ fn status_permits_body(status: u16) -> bool {
     !matches!(status, 100..=199 | 204 | 304)
 }
 
-fn upstream_content_length(headers: &[(String, String)]) -> Option<usize> {
+fn upstream_content_length(headers: &[(String, String)]) -> Option<u64> {
     headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .and_then(|(_, value)| value.parse::<u64>().ok())
 }
 
 async fn write_stream_head<W>(
     stream: &mut W,
     status: u16,
     headers: &[(String, String)],
-    content_length: Option<usize>,
+    content_length: Option<u64>,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1808,6 +1808,7 @@ fn reason_phrase(status: u16) -> &'static str {
         409 => "Conflict",
         410 => "Gone",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         417 => "Expectation Failed",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -1972,5 +1973,19 @@ mod tests {
         assert!(subscription.recv().await.unwrap().carrier_live);
         assert!(!subscription.recv().await.unwrap().carrier_live);
         assert!(subscription.recv().await.unwrap().carrier_live);
+    }
+
+    #[test]
+    fn large_content_length_and_416_reason_phrase_are_preserved() {
+        let headers = vec![
+            ("Content-Length".to_string(), "300000000000".to_string()),
+            (
+                "Content-Disposition".to_string(),
+                "attachment; filename=\"solstone-journal-2026-11-26.zip\"".to_string(),
+            ),
+        ];
+        assert_eq!(upstream_content_length(&headers), Some(300_000_000_000_u64));
+        assert_eq!(reason_phrase(206), "Partial Content");
+        assert_eq!(reason_phrase(416), "Range Not Satisfiable");
     }
 }

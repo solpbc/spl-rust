@@ -34,7 +34,6 @@
 #![cfg_attr(
     test,
     expect(
-        clippy::byte_char_slices,
         clippy::format_push_string,
         clippy::needless_pass_by_value,
         clippy::panic,

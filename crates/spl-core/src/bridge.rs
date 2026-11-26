@@ -536,6 +536,7 @@ fn should_preserve_response_header(name: &str) -> bool {
     matches!(
         name,
         "content-type"
+            | "content-disposition"
             | "content-encoding"
             | "cache-control"
             | "etag"
@@ -1087,10 +1088,19 @@ mod tests {
         let names = names();
         let upstream = vec![
             ("content-type".to_string(), "text/html".to_string()),
+            (
+                "content-disposition".to_string(),
+                "attachment; filename=\"journal-export-2026-11-26.zip\"".to_string(),
+            ),
             ("content-length".to_string(), "10".to_string()),
             ("transfer-encoding".to_string(), "chunked".to_string()),
             ("connection".to_string(), "close".to_string()),
             ("etag".to_string(), "\"abc\"".to_string()),
+            ("accept-ranges".to_string(), "bytes".to_string()),
+            (
+                "content-range".to_string(),
+                "bytes 4294967296-4294967311/300000000000".to_string(),
+            ),
             ("x-content-type-options".to_string(), "nosniff".to_string()),
             (
                 "set-cookie".to_string(),
@@ -1110,7 +1120,16 @@ mod tests {
         );
 
         assert!(headers.contains(&("content-type".to_string(), "text/html".to_string())));
+        assert!(headers.contains(&(
+            "content-disposition".to_string(),
+            "attachment; filename=\"journal-export-2026-11-26.zip\"".to_string()
+        )));
         assert!(headers.contains(&("etag".to_string(), "\"abc\"".to_string())));
+        assert!(headers.contains(&("accept-ranges".to_string(), "bytes".to_string())));
+        assert!(headers.contains(&(
+            "content-range".to_string(),
+            "bytes 4294967296-4294967311/300000000000".to_string()
+        )));
         assert!(headers.contains(&("x-content-type-options".to_string(), "nosniff".to_string())));
         assert!(headers.contains(&(
             "set-cookie".to_string(),

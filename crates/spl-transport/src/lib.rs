@@ -266,6 +266,9 @@ pub enum TransportError {
     /// Pairing ceremony validation failed.
     #[error("pairing failed: {0}")]
     Pairing(String),
+    /// The journal refused direct pairing because no pairing window is open.
+    #[error("pairing window closed")]
+    PairWindowClosed,
     /// The application endpoint rejected a request.
     #[error("server rejected request: HTTP {status} {body}")]
     Rejected {
@@ -382,6 +385,27 @@ pub(crate) fn classify_tls_refusal(error: &io::Error) -> Option<TransportError> 
     }
 }
 
+/// Classify a TLS refusal on a certless direct-pairing connection, without
+/// retaining peer-controlled detail.
+///
+/// Call this only once the handshake has confirmed the journal against the
+/// pairing link's CA pin and sent Client Finished, and before the journal has
+/// sent any application data (`.proto-ref/session.md` § 7). A journal with no
+/// open direct pairing window demands a client certificate and rejects a
+/// certless pairing client with `certificate_required` (116). Any other alert,
+/// clean close, reset, or socket error stays unclassified.
+pub(crate) fn classify_direct_pairing_refusal(error: &io::Error) -> Option<TransportError> {
+    match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<RustlsError>())
+    {
+        Some(RustlsError::AlertReceived(AlertDescription::CertificateRequired)) => {
+            Some(TransportError::PairWindowClosed)
+        }
+        _ => None,
+    }
+}
+
 /// Return a stable, secret-free diagnostic code for a transport error.
 pub fn transport_error_code(error: &TransportError) -> String {
     match error {
@@ -397,6 +421,7 @@ pub fn transport_error_code(error: &TransportError) -> String {
         TransportError::Json(_) => "json".to_string(),
         TransportError::PairLink(_) => "pair_link".to_string(),
         TransportError::Pairing(_) => "pairing".to_string(),
+        TransportError::PairWindowClosed => "pair_window_closed".to_string(),
         TransportError::Rejected { status, body: _ } => format!("http_{status}"),
         TransportError::Relay(relay) => match relay {
             RelayError::HomeOffline => "relay_home_offline",
@@ -461,6 +486,7 @@ mod tests {
             (TransportError::Json(json_error), "json"),
             (TransportError::PairLink("token=abc".into()), "pair_link"),
             (TransportError::Pairing("sha256:abc".into()), "pairing"),
+            (TransportError::PairWindowClosed, "pair_window_closed"),
             (
                 TransportError::Rejected {
                     status: 503,
@@ -754,5 +780,49 @@ mod tests {
         );
         assert!(classify_tls_refusal(&io::Error::from(io::ErrorKind::UnexpectedEof)).is_none());
         assert!(classify_tls_refusal(&io::Error::from(io::ErrorKind::ConnectionReset)).is_none());
+    }
+
+    // Falsified by matching alerts other than certificate_required (116) on a direct pairing
+    // stream: an unrelated TLS refusal or socket drop would falsely claim the pairing window
+    // closed.
+    #[test]
+    fn classify_direct_pairing_refusal_names_only_certificate_required() {
+        assert!(matches!(
+            classify_direct_pairing_refusal(&tls_io_error(RustlsError::AlertReceived(
+                AlertDescription::CertificateRequired
+            ))),
+            Some(TransportError::PairWindowClosed)
+        ));
+        for description in [
+            AlertDescription::CloseNotify,
+            AlertDescription::AccessDenied,
+            AlertDescription::CertificateUnknown,
+            AlertDescription::InternalError,
+            AlertDescription::UnknownCA,
+            AlertDescription::BadCertificate,
+            AlertDescription::Unknown(200),
+        ] {
+            assert!(
+                classify_direct_pairing_refusal(&tls_io_error(RustlsError::AlertReceived(
+                    description
+                )))
+                .is_none(),
+                "alert {description:?} must stay unclassified on direct pairing"
+            );
+        }
+        assert!(
+            classify_direct_pairing_refusal(&tls_io_error(RustlsError::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            )))
+            .is_none()
+        );
+        assert!(
+            classify_direct_pairing_refusal(&io::Error::from(io::ErrorKind::UnexpectedEof))
+                .is_none()
+        );
+        assert!(
+            classify_direct_pairing_refusal(&io::Error::from(io::ErrorKind::ConnectionReset))
+                .is_none()
+        );
     }
 }

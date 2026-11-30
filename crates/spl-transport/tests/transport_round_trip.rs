@@ -5524,3 +5524,256 @@ async fn transport_client_request_failure_after_tls_accept_sets_no_success_and_p
 
     server.await.unwrap();
 }
+
+fn journal_door_requiring_client_auth(
+    ca: &rcgen::Certificate,
+    ca_key: &KeyPair,
+) -> (TlsAcceptor, Vec<u8>) {
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf = CertificateParams::new(vec!["spl.local".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, ca, ca_key)
+        .unwrap();
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(RejectVerifier(
+                CertificateError::ApplicationVerificationFailure,
+            )))
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(leaf.der().to_vec()),
+                    CertificateDer::from(ca.der().to_vec()),
+                ],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap();
+    (
+        TlsAcceptor::from(Arc::new(config)),
+        spl_core::ca::sha256(ca.der())[..16].to_vec(),
+    )
+}
+
+// Protocol: `.proto-ref/session.md` § 7. A journal with no open direct pairing window demands a
+// client certificate and rejects a certless pairing client with `certificate_required` (116)
+// after the client confirmed the journal against the link's CA pin and sent Client Finished.
+// Falsified by leaving `certificate_required` as `TransportError::Io` or by continuing to later
+// candidate endpoints after the journal answered.
+#[tokio::test]
+async fn direct_pairing_returns_pair_window_closed_on_real_certificate_required_and_short_circuits()
+{
+    let (ca_cert, ca_key) = journal_ca();
+    let (acceptor, pin) = journal_door_requiring_client_auth(&ca_cert, &ca_key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_port = second_listener.local_addr().unwrap().port();
+    let second_accepts = Arc::new(AtomicUsize::new(0));
+    let second_accepts_clone = second_accepts.clone();
+
+    let second_server = tokio::spawn(async move {
+        while let Ok((stream, _)) = second_listener.accept().await {
+            second_accepts_clone.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let server = tokio::spawn(async move {
+        for _ in 0..25 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Err((_, mut io)) = acceptor.accept(tcp).into_fallible().await {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        let _ = io.shutdown().await;
+                        let mut discard = [0u8; 4096];
+                        while matches!(io.read(&mut discard).await, Ok(n) if n > 0) {}
+                    })
+                    .await;
+                }
+            });
+        }
+    });
+
+    let endpoints = [
+        spl_core::pairlink::Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port,
+        },
+        spl_core::pairlink::Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port: second_port,
+        },
+    ];
+    for attempt in 0..25 {
+        let error = spl_transport::pairing::pair(
+            &endpoints,
+            PAIR_EXAMPLE_NONCE,
+            &pin,
+            PAIR_EXAMPLE_DEVICE_LABEL,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, TransportError::PairWindowClosed),
+            "attempt {attempt}: expected PairWindowClosed, got {error:?}"
+        );
+    }
+
+    assert_eq!(second_accepts.load(Ordering::SeqCst), 0);
+    server.await.unwrap();
+    second_server.abort();
+}
+
+// Protocol: `.proto-ref/session.md` § 7. A `certificate_required` alert that arrives before the
+// client confirmed the journal against the link's CA pin and sent Client Finished is not the
+// journal's answer and must stay an ordinary handshake failure.
+#[tokio::test]
+async fn direct_pairing_ignores_certificate_required_before_client_finished() {
+    let (ca_cert, _ca_key) = journal_ca();
+    let pin = spl_core::ca::sha256(ca_cert.der())[..16].to_vec();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut client_hello = [0u8; 4096];
+        let _ = tcp.read(&mut client_hello).await;
+        // Raw TLS fatal alert record: Alert(21), TLS 1.2 record version (0x03, 0x03), len 2,
+        // fatal(2), certificate_required(116).
+        let _ = tcp
+            .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 116])
+            .await;
+        let _ = tcp.flush().await;
+        let _ = tcp.shutdown().await;
+        let mut discard = [0u8; 1024];
+        while matches!(tcp.read(&mut discard).await, Ok(n) if n > 0) {}
+    });
+
+    let endpoints = [spl_core::pairlink::Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port,
+    }];
+    let error = spl_transport::pairing::pair(
+        &endpoints,
+        PAIR_EXAMPLE_NONCE,
+        &pin,
+        PAIR_EXAMPLE_DEVICE_LABEL,
+        &serde_json::Map::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, TransportError::Tls(_)),
+        "expected Tls error for pre-Finished alert 116, got {error:?}"
+    );
+    server.await.unwrap();
+}
+
+// Protocol: `.proto-ref/session.md` § 7. A peer that does not hold the pairing link's pinned CA
+// must fail inside the handshake before Client Finished is sent, even if it demands a client
+// certificate.
+#[tokio::test]
+async fn direct_pairing_wrong_ca_pin_peer_rejects_before_client_finished() {
+    let (expected_ca, _expected_key) = journal_ca();
+    let expected_pin = spl_core::ca::sha256(expected_ca.der())[..16].to_vec();
+    let (other_ca, other_key) = journal_ca();
+    let (acceptor, _other_pin) = journal_door_requiring_client_auth(&other_ca, &other_key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let _ = acceptor.accept(tcp).await;
+    });
+
+    let endpoints = [spl_core::pairlink::Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port,
+    }];
+    let error = spl_transport::pairing::pair(
+        &endpoints,
+        PAIR_EXAMPLE_NONCE,
+        &expected_pin,
+        PAIR_EXAMPLE_DEVICE_LABEL,
+        &serde_json::Map::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, TransportError::UnknownJournal(_)),
+        "expected UnknownJournal for wrong-CA peer, got {error:?}"
+    );
+    server.await.unwrap();
+}
+
+// Protocol: `.proto-ref/session.md` § 7. A clean close (`close_notify`) or TCP reset after
+// Client Finished and before any data stays an ordinary transport failure, never a closed window.
+#[tokio::test]
+async fn direct_pairing_clean_close_and_reset_before_data_stay_ordinary_failures() {
+    let (ca_cert, ca_key) = journal_ca();
+    let (acceptor, pin) = journal_door(&ca_cert, &ca_key);
+
+    // Clean close (`close_notify`) before sending any application data.
+    let close_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let close_port = close_listener.local_addr().unwrap().port();
+    let close_acceptor = acceptor.clone();
+    let close_server = tokio::spawn(async move {
+        let (tcp, _) = close_listener.accept().await.unwrap();
+        let mut tls = close_acceptor.accept(tcp).await.unwrap();
+        let _ = tls.shutdown().await;
+    });
+
+    let close_err = spl_transport::pairing::pair(
+        &[spl_core::pairlink::Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port: close_port,
+        }],
+        PAIR_EXAMPLE_NONCE,
+        &pin,
+        PAIR_EXAMPLE_DEVICE_LABEL,
+        &serde_json::Map::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !matches!(close_err, TransportError::PairWindowClosed),
+        "clean close must not read as PairWindowClosed: {close_err:?}"
+    );
+    close_server.await.unwrap();
+
+    // TCP reset (SO_LINGER 0) right after handshake, before sending any application data.
+    let reset_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reset_port = reset_listener.local_addr().unwrap().port();
+    let reset_server = tokio::spawn(async move {
+        let (tcp, _) = reset_listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let (tcp, _) = tls.into_inner();
+        #[expect(
+            deprecated,
+            reason = "SO_LINGER with zero duration triggers an immediate TCP RST in the test without blocking"
+        )]
+        let _ = tcp.set_linger(Some(std::time::Duration::ZERO));
+        drop(tcp);
+    });
+
+    let reset_err = spl_transport::pairing::pair(
+        &[spl_core::pairlink::Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port: reset_port,
+        }],
+        PAIR_EXAMPLE_NONCE,
+        &pin,
+        PAIR_EXAMPLE_DEVICE_LABEL,
+        &serde_json::Map::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !matches!(reset_err, TransportError::PairWindowClosed),
+        "TCP reset must not read as PairWindowClosed: {reset_err:?}"
+    );
+    reset_server.await.unwrap();
+}

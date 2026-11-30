@@ -28,7 +28,7 @@ use spl_core::{PAIR_PATH, PairRequest, PairResponse, ca};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use crate::connection::{dial_tls, run_request_over_stream};
+use crate::connection::{RefusalNaming, dial_tls, run_request_over_stream_with_options};
 use crate::credential::{Credential, EndpointAddr, GeneratedKey, generate_csr};
 use crate::relay_pairing;
 use crate::{TransportError, spki_pin, tls};
@@ -102,9 +102,21 @@ impl PreparedDirectPairConnection for TlsPreparedDirectPairConnection {
         headers: &'a [(String, String)],
         body: &'a [u8],
     ) -> DirectPairSendFuture<'a> {
-        Box::pin(
-            async move { run_request_over_stream(self.stream, method, path, headers, body).await },
-        )
+        Box::pin(async move {
+            let write_initiated = std::sync::atomic::AtomicBool::new(false);
+            run_request_over_stream_with_options(
+                self.stream,
+                method,
+                path,
+                headers,
+                body,
+                spl_core::mux::MAX_ASSEMBLED_BYTES,
+                None,
+                &write_initiated,
+                RefusalNaming::DirectPairingWindowClosed,
+            )
+            .await
+        })
     }
 }
 
@@ -238,6 +250,7 @@ pub async fn pair_with_seam_observed(
                 crate::observe::note_selected_path(observer, crate::request::SelectedPath::Direct);
                 return Ok(cred);
             }
+            Err(TransportError::PairWindowClosed) => return Err(TransportError::PairWindowClosed),
             Err(e) => last_err = Some(e),
         }
     }

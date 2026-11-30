@@ -28,7 +28,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::tls::pinned_server_name;
-use crate::{TransportError, classify_dial_refusal, classify_tls_refusal};
+use crate::{
+    TransportError, classify_dial_refusal, classify_direct_pairing_refusal, classify_tls_refusal,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on the TLS handshake that follows a successful connect. A LAN or
@@ -142,7 +144,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let write_initiated = std::sync::atomic::AtomicBool::new(false);
-    // Pairing and one-shot callers may talk to a peer that has not proven a pinned
+    // One-shot callers may talk to a peer that has not proven a pinned
     // identity, so no alert on this stream is named as a refusal.
     run_request_over_stream_with_options(
         stream,
@@ -228,6 +230,7 @@ where
                         &frame,
                         "PL write timed out sending request frame",
                         accepted,
+                        naming,
                     )
                     .await?;
                     if payload_len > 0 {
@@ -241,6 +244,7 @@ where
                         &mut stream,
                         "PL write timed out flushing request frames",
                         accepted,
+                        naming,
                     )
                     .await?;
                 }
@@ -259,7 +263,7 @@ where
                         "PL read timed out awaiting response or window grant",
                     ))
                 })?
-                .map_err(|error| stream_error(error, accepted))?;
+                .map_err(|error| stream_error(error, accepted, naming))?;
             if n == 0 {
                 break; // peer closed the connection
             }
@@ -275,12 +279,14 @@ where
                         &reset,
                         "PL write timed out sending flow-control reset",
                         accepted,
+                        naming,
                     )
                     .await?;
                     flush_with_timeout(
                         &mut stream,
                         "PL write timed out flushing flow-control reset",
                         accepted,
+                        naming,
                     )
                     .await?;
                     return Err(TransportError::Mux(MuxError::FlowControl));
@@ -293,6 +299,7 @@ where
                     &pong,
                     "PL write timed out sending pong",
                     accepted,
+                    naming,
                 )
                 .await?;
                 originated = true;
@@ -303,6 +310,7 @@ where
                     &frame,
                     "PL write timed out sending originated frame",
                     accepted,
+                    naming,
                 )
                 .await?;
                 originated = true;
@@ -312,6 +320,7 @@ where
                     &mut stream,
                     "PL write timed out flushing originated frames",
                     accepted,
+                    naming,
                 )
                 .await?;
             }
@@ -327,10 +336,12 @@ where
         // can fail before its verdict has been read. Read once more, briefly.
         // An invalid local request is not the connection's doing.
         Err(TransportError::Io(error)) if error.kind() != io::ErrorKind::InvalidInput => {
-            return Err(match read_verdict(&mut stream, &mut buf, accepted).await {
-                Some(refusal) => refusal,
-                None => TransportError::Io(error),
-            });
+            return Err(
+                match read_verdict(&mut stream, &mut buf, accepted, naming).await {
+                    Some(refusal) => refusal,
+                    None => TransportError::Io(error),
+                },
+            );
         }
         other => other?,
     }
@@ -347,9 +358,13 @@ where
 /// Whether a request stream names TLS refusals.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefusalNaming {
-    /// The peer proved the pinned journal identity while dialing: an alert
-    /// before its first data is its verdict.
+    /// The peer proved the pinned journal identity on an authenticated
+    /// connection while dialing: an alert before its first data is its verdict.
     BeforeFirstData,
+    /// The peer proved the pairing link's CA pin on a certless direct-pairing
+    /// connection while dialing: `certificate_required` (116) before its first
+    /// data means no pairing window is open (`.proto-ref/session.md` § 7).
+    DirectPairingWindowClosed,
     /// The peer's identity is not established here; never name a refusal.
     Never,
 }
@@ -359,7 +374,12 @@ const VERDICT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Read the journal's verdict after an I/O failure, if it has not sent any
 /// data yet.
-async fn read_verdict<S>(stream: &mut S, buf: &mut [u8], accepted: bool) -> Option<TransportError>
+async fn read_verdict<S>(
+    stream: &mut S,
+    buf: &mut [u8],
+    accepted: bool,
+    naming: RefusalNaming,
+) -> Option<TransportError>
 where
     S: AsyncRead + Unpin,
 {
@@ -367,18 +387,26 @@ where
         return None;
     }
     match tokio::time::timeout(VERDICT_READ_TIMEOUT, stream.read(buf)).await {
-        Ok(Err(error)) => classify_tls_refusal(&error),
+        Ok(Err(error)) => classify_stream_refusal(&error, naming),
         Ok(Ok(_)) | Err(_) => None,
     }
 }
 
 /// Classify a stream error, naming a TLS refusal only before the peer has
 /// sent anything.
-fn stream_error(error: io::Error, accepted: bool) -> TransportError {
-    if !accepted && let Some(refusal) = classify_tls_refusal(&error) {
+fn stream_error(error: io::Error, accepted: bool, naming: RefusalNaming) -> TransportError {
+    if !accepted && let Some(refusal) = classify_stream_refusal(&error, naming) {
         return refusal;
     }
     TransportError::Io(error)
+}
+
+fn classify_stream_refusal(error: &io::Error, naming: RefusalNaming) -> Option<TransportError> {
+    match naming {
+        RefusalNaming::BeforeFirstData => classify_tls_refusal(error),
+        RefusalNaming::DirectPairingWindowClosed => classify_direct_pairing_refusal(error),
+        RefusalNaming::Never => None,
+    }
 }
 
 async fn write_all_with_timeout<S>(
@@ -386,6 +414,7 @@ async fn write_all_with_timeout<S>(
     bytes: &[u8],
     message: &'static str,
     accepted: bool,
+    naming: RefusalNaming,
 ) -> Result<(), TransportError>
 where
     S: AsyncWrite + Unpin,
@@ -393,13 +422,14 @@ where
     tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(bytes))
         .await
         .map_err(|_| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, message)))?
-        .map_err(|error| stream_error(error, accepted))
+        .map_err(|error| stream_error(error, accepted, naming))
 }
 
 async fn flush_with_timeout<S>(
     stream: &mut S,
     message: &'static str,
     accepted: bool,
+    naming: RefusalNaming,
 ) -> Result<(), TransportError>
 where
     S: AsyncWrite + Unpin,
@@ -407,7 +437,7 @@ where
     tokio::time::timeout(WRITE_TIMEOUT, stream.flush())
         .await
         .map_err(|_| TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, message)))?
-        .map_err(|error| stream_error(error, accepted))
+        .map_err(|error| stream_error(error, accepted, naming))
 }
 
 #[cfg(test)]
@@ -468,6 +498,104 @@ mod tests {
             io::ErrorKind::InvalidData,
             rustls::Error::AlertReceived(rustls::AlertDescription::InternalError),
         )
+    }
+
+    fn alert_116() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired),
+        )
+    }
+
+    struct FailingWriteThenAlertStream {
+        read_error: Option<io::Error>,
+    }
+
+    impl AsyncRead for FailingWriteThenAlertStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.read_error.take() {
+                Some(error) => Poll::Ready(Err(error)),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl AsyncWrite for FailingWriteThenAlertStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // Falsified by leaving certificate_required unclassified on direct pairing, classifying
+    // other alerts or post-first-data alerts as a closed window, or losing the alert when a
+    // write races the peer's close.
+    #[tokio::test]
+    async fn direct_pairing_names_only_pre_data_certificate_required_and_recovers_write_race() {
+        assert!(matches!(
+            scripted_request(
+                vec![Err(alert_116())],
+                RefusalNaming::DirectPairingWindowClosed
+            )
+            .await,
+            Err(TransportError::PairWindowClosed)
+        ));
+        assert!(matches!(
+            scripted_request(
+                vec![Err(alert_80())],
+                RefusalNaming::DirectPairingWindowClosed
+            )
+            .await,
+            Err(TransportError::Io(_))
+        ));
+
+        let ping = Frame::new(0, spl_core::frame::FLAG_PING, vec![0; 8])
+            .encode()
+            .unwrap();
+        assert!(matches!(
+            scripted_request(
+                vec![Ok(ping), Err(alert_116())],
+                RefusalNaming::DirectPairingWindowClosed
+            )
+            .await,
+            Err(TransportError::Io(_))
+        ));
+        assert!(matches!(
+            scripted_request(vec![Err(alert_116())], RefusalNaming::Never).await,
+            Err(TransportError::Io(_))
+        ));
+
+        let write_initiated = std::sync::atomic::AtomicBool::new(false);
+        let race = run_request_over_stream_with_options(
+            FailingWriteThenAlertStream {
+                read_error: Some(alert_116()),
+            },
+            "POST",
+            "/app/network/pair?token=deadbeef",
+            &[],
+            b"{}",
+            spl_core::mux::MAX_ASSEMBLED_BYTES,
+            None,
+            &write_initiated,
+            RefusalNaming::DirectPairingWindowClosed,
+        )
+        .await;
+        assert!(matches!(race, Err(TransportError::PairWindowClosed)));
     }
 
     async fn scripted_request(

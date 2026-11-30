@@ -34,6 +34,7 @@ fn match_transport_error_exhaustively(err: &TransportError) -> &'static str {
         TransportError::Json(_) => "json",
         TransportError::PairLink(_) => "pair_link",
         TransportError::Pairing(_) => "pairing",
+        TransportError::PairWindowClosed => "pair_window_closed",
         TransportError::Rejected { .. } => "rejected",
         TransportError::Relay(_) => "relay",
         TransportError::RelayControlRejected { .. } => "relay_control_rejected",

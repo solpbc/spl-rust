@@ -13,14 +13,18 @@
 //! One key/CSR and request body are generated per ceremony; consumer-defined
 //! additional fields are flattened into that request without changing the
 //! generated CSR or device label.
-//! Candidates are prepared in order, but only a pre-write preparation failure
-//! advances to the next candidate: the first prepared connection receives the
-//! sole request and its outcome is terminal.
+//! Candidates are dialled in order with a short stagger so a reachable address
+//! answers without waiting on silent earlier ones, while a fast first address
+//! remains the only connection opened. At most one nonce-bearing pair request
+//! is sent, on the first prepared connection, and its outcome is terminal;
+//! every other in-flight dial is cancelled before any request byte is written.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::ClientConfig;
 use spl_core::http::HttpResponse;
 use spl_core::pairlink::{self, Endpoint, ParsedPairLink};
@@ -32,6 +36,13 @@ use crate::connection::{RefusalNaming, dial_tls, run_request_over_stream_with_op
 use crate::credential::{Credential, EndpointAddr, GeneratedKey, generate_csr};
 use crate::relay_pairing;
 use crate::{TransportError, spki_pin, tls};
+
+/// How long one direct-pairing dial runs alone before the next candidate starts
+/// beside it. A journal that answers sooner is the only connection this pairing
+/// opens, and a link whose addresses are all silent fails in about one dial
+/// timeout plus this interval per further candidate rather than one full
+/// timeout per candidate.
+const DIRECT_DIAL_STAGGER: Duration = Duration::from_millis(500);
 
 /// Boxed future returned while preparing a direct-pairing connection.
 pub type DirectPairPrepareFuture<'a> = Pin<
@@ -182,7 +193,7 @@ pub async fn pair_observed(
 ///
 /// # Panics
 ///
-/// Does not panic: the non-empty endpoint guard and exhaustive candidate loop
+/// Does not panic: the non-empty endpoint guard and exhaustive candidate race
 /// guarantee a preparation error is recorded before the invariant assertion.
 pub async fn pair_with_seam(
     endpoints: &[Endpoint],
@@ -213,7 +224,7 @@ pub async fn pair_with_seam(
 ///
 /// # Panics
 ///
-/// Does not panic: the non-empty endpoint guard and exhaustive candidate loop
+/// Does not panic: the non-empty endpoint guard and exhaustive candidate race
 /// guarantee a preparation error is recorded before the invariant assertion.
 pub async fn pair_with_seam_observed(
     endpoints: &[Endpoint],
@@ -234,32 +245,121 @@ pub async fn pair_with_seam_observed(
     let body = serde_json::to_vec(&request)?;
     let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
 
-    let mut last_err: Option<TransportError> = None;
-    for endpoint in endpoints {
-        crate::observe::note_dial_attempt(observer);
-        match seam.prepare(config.clone(), endpoint).await {
-            Ok(connection) => {
-                crate::observe::note_direct_success(observer);
-                let response = connection.send("POST", &path, &headers, &body).await?;
-                let cred = credential_from_direct_pair_response(
-                    response,
-                    generated,
-                    ca_fp_prefix,
-                    endpoints,
-                )?;
-                crate::observe::note_selected_path(observer, crate::request::SelectedPath::Direct);
-                return Ok(cred);
-            }
-            Err(TransportError::PairWindowClosed) => return Err(TransportError::PairWindowClosed),
-            Err(e) => last_err = Some(e),
+    let connection =
+        race_direct_dials(endpoints, &config, &seam, observer, DIRECT_DIAL_STAGGER).await?;
+
+    crate::observe::note_direct_success(observer);
+    let response = connection.send("POST", &path, &headers, &body).await?;
+    let cred = credential_from_direct_pair_response(response, generated, ca_fp_prefix, endpoints)?;
+    crate::observe::note_selected_path(observer, crate::request::SelectedPath::Direct);
+    Ok(cred)
+}
+
+/// Open a certless CA-pinned connection to one of `endpoints`, without sending
+/// any request bytes.
+///
+/// Per `proto/pairing.md` (multi-candidate form), candidates start in link
+/// order, each `stagger` after the newest or at once when the newest in-flight
+/// dial fails (or none remain in flight). The first prepared connection wins;
+/// dropping `in_flight` cancels every other dial and drops any connection that
+/// came up concurrently before any request byte is written. A `PairWindowClosed`
+/// refusal stops remaining dials immediately. When all candidates fail, the
+/// error is chosen in dial order (keeping a wrong-CA refusal over an
+/// unreachable dial).
+async fn race_direct_dials(
+    endpoints: &[Endpoint],
+    config: &Arc<ClientConfig>,
+    seam: &Arc<dyn DirectPairingSeam>,
+    observer: Option<&crate::observe::OperationObserver>,
+    stagger: Duration,
+) -> Result<Box<dyn PreparedDirectPairConnection>, TransportError> {
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_index: usize = 0;
+    let mut failures: Vec<(usize, TransportError)> = Vec::with_capacity(endpoints.len());
+    let stagger_sleep = tokio::time::sleep(stagger);
+    tokio::pin!(stagger_sleep);
+    let mut stagger_armed = false;
+
+    let start_next = |next_index: &mut usize,
+                      in_flight: &mut FuturesUnordered<_>,
+                      stagger_sleep: &mut Pin<&mut tokio::time::Sleep>,
+                      stagger_armed: &mut bool| {
+        if *next_index >= endpoints.len() {
+            *stagger_armed = false;
+            return;
         }
+        let index = *next_index;
+        *next_index += 1;
+        let endpoint = &endpoints[index];
+        crate::observe::note_dial_attempt(observer);
+        let fut = seam.prepare(config.clone(), endpoint);
+        in_flight.push(async move { (index, fut.await) });
+        if *next_index < endpoints.len() {
+            stagger_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + stagger);
+            *stagger_armed = true;
+        } else {
+            *stagger_armed = false;
+        }
+    };
+
+    start_next(
+        &mut next_index,
+        &mut in_flight,
+        &mut stagger_sleep,
+        &mut stagger_armed,
+    );
+
+    while !in_flight.is_empty() {
+        tokio::select! {
+            biased;
+            maybe = in_flight.next() => {
+                let Some((index, result)) = maybe else {
+                    break;
+                };
+                match result {
+                    Ok(connection) => {
+                        return Ok(connection);
+                    }
+                    Err(TransportError::PairWindowClosed) => {
+                        return Err(TransportError::PairWindowClosed);
+                    }
+                    Err(err) => {
+                        failures.push((index, err));
+                        if in_flight.is_empty() || index + 1 == next_index {
+                            start_next(
+                                &mut next_index,
+                                &mut in_flight,
+                                &mut stagger_sleep,
+                                &mut stagger_armed,
+                            );
+                        }
+                    }
+                }
+            }
+            () = &mut stagger_sleep, if stagger_armed => {
+                stagger_armed = false;
+                start_next(
+                    &mut next_index,
+                    &mut in_flight,
+                    &mut stagger_sleep,
+                    &mut stagger_armed,
+                );
+            }
+        }
+    }
+
+    failures.sort_by_key(|(index, _)| *index);
+    let mut chosen: Option<TransportError> = None;
+    for (_, err) in failures {
+        chosen = Some(crate::prefer_refusal(chosen, err));
     }
     #[expect(
         clippy::expect_used,
-        reason = "the non-empty endpoint guard and exhaustive loop prove that a preparation error was recorded"
+        reason = "the non-empty endpoint guard and exhaustive race prove that a preparation error was recorded"
     )]
-    let last_err = last_err.expect("a non-empty endpoint list always records a preparation error");
-    Err(last_err)
+    Err(chosen.expect("a non-empty endpoint list always records a preparation error"))
 }
 
 /// Parse a `https://go.solstone.app/p#…` pair-link and pair against it.
@@ -1328,5 +1428,789 @@ mod tests {
             tls::pinned_ca_jid(&[copied.pem()], &ca::sha256(copied.der())[..16]),
             None
         );
+    }
+
+    struct DelayedOutcome {
+        delay: Duration,
+        result: Result<(), TransportError>,
+    }
+
+    #[derive(Debug, Default)]
+    struct StaggeredCounters {
+        started: Vec<(Endpoint, Duration)>,
+        dropped_in_flight: Vec<Endpoint>,
+        sent_endpoints: Vec<Endpoint>,
+    }
+
+    struct DropGuard {
+        endpoint: Endpoint,
+        finished: bool,
+        counters: Arc<Mutex<StaggeredCounters>>,
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            if !self.finished {
+                self.counters
+                    .lock()
+                    .unwrap()
+                    .dropped_in_flight
+                    .push(self.endpoint.clone());
+            }
+        }
+    }
+
+    struct TrackedPreparedConnection {
+        endpoint: Endpoint,
+        counters: Arc<Mutex<StaggeredCounters>>,
+        send_script: Arc<Mutex<Option<SendScript>>>,
+    }
+
+    impl PreparedDirectPairConnection for TrackedPreparedConnection {
+        fn send<'a>(
+            self: Box<Self>,
+            _method: &'a str,
+            _path: &'a str,
+            _headers: &'a [(String, String)],
+            body: &'a [u8],
+        ) -> DirectPairSendFuture<'a> {
+            self.counters
+                .lock()
+                .unwrap()
+                .sent_endpoints
+                .push(self.endpoint.clone());
+            let script = self
+                .send_script
+                .lock()
+                .unwrap()
+                .take()
+                .expect("at most one nonce-bearing pair request sent");
+            let result = script(body);
+            Box::pin(async move { result })
+        }
+    }
+
+    struct DelayedDirectPairingSeam {
+        origin: tokio::time::Instant,
+        outcomes: Mutex<VecDeque<DelayedOutcome>>,
+        send_script: Arc<Mutex<Option<SendScript>>>,
+        counters: Arc<Mutex<StaggeredCounters>>,
+    }
+
+    impl DelayedDirectPairingSeam {
+        fn new(outcomes: Vec<DelayedOutcome>, send_script: SendScript) -> Arc<Self> {
+            Arc::new(Self {
+                origin: tokio::time::Instant::now(),
+                outcomes: Mutex::new(VecDeque::from(outcomes)),
+                send_script: Arc::new(Mutex::new(Some(send_script))),
+                counters: Arc::new(Mutex::new(StaggeredCounters::default())),
+            })
+        }
+
+        fn counters(&self) -> Arc<Mutex<StaggeredCounters>> {
+            self.counters.clone()
+        }
+    }
+
+    impl DirectPairingSeam for DelayedDirectPairingSeam {
+        fn prepare<'a>(
+            &'a self,
+            _config: Arc<ClientConfig>,
+            endpoint: &'a Endpoint,
+        ) -> DirectPairPrepareFuture<'a> {
+            let elapsed = tokio::time::Instant::now().saturating_duration_since(self.origin);
+            let ep = endpoint.clone();
+            self.counters
+                .lock()
+                .unwrap()
+                .started
+                .push((ep.clone(), elapsed));
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted delayed outcome");
+            let counters = self.counters.clone();
+            let send_script = self.send_script.clone();
+            Box::pin(async move {
+                let mut guard = DropGuard {
+                    endpoint: ep.clone(),
+                    finished: false,
+                    counters: counters.clone(),
+                };
+                if !outcome.delay.is_zero() {
+                    tokio::time::sleep(outcome.delay).await;
+                }
+                guard.finished = true;
+                outcome.result?;
+                Ok(Box::new(TrackedPreparedConnection {
+                    endpoint: ep,
+                    counters,
+                    send_script,
+                }) as Box<dyn PreparedDirectPairConnection>)
+            })
+        }
+    }
+
+    fn four_endpoints() -> Vec<Endpoint> {
+        vec![
+            endpoint("10.0.0.1", 7657),
+            endpoint("10.0.0.2", 7657),
+            endpoint("10.0.0.3", 7657),
+            endpoint("100.64.0.4", 7657),
+        ]
+    }
+
+    // proto/pairing.md (multi-candidate form): a link whose addresses are all silent
+    // fails in roughly one timeout plus stagger per further dial, not one full timeout
+    // per address.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_four_silent_candidates_fail_in_roughly_one_timeout() {
+        let start = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(10);
+        let seam = DelayedDirectPairingSeam::new(
+            (0..4)
+                .map(|_| DelayedOutcome {
+                    delay: timeout,
+                    result: Err(TransportError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ))),
+                })
+                .collect(),
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = four_endpoints();
+        let obs = crate::OperationObserver::new();
+
+        let err = pair_with_seam_observed(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+            Some(&obs),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
+
+        assert!(matches!(err, TransportError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut));
+        // 10 s + 3 * 0.5 s = 11.5 s (sequential would be 40 s).
+        assert_eq!(elapsed, timeout + DIRECT_DIAL_STAGGER * 3);
+        assert_eq!(obs.dial_attempts(), 4);
+        assert_eq!(obs.direct_successes(), 0);
+        let c = counters.lock().unwrap();
+        assert_eq!(
+            c.started,
+            vec![
+                (endpoints[0].clone(), Duration::ZERO),
+                (endpoints[1].clone(), DIRECT_DIAL_STAGGER),
+                (endpoints[2].clone(), DIRECT_DIAL_STAGGER * 2),
+                (endpoints[3].clone(), DIRECT_DIAL_STAGGER * 3),
+            ]
+        );
+        assert!(c.sent_endpoints.is_empty());
+    }
+
+    // proto/pairing.md (multi-candidate form): a later answering candidate wins while
+    // earlier silent dials are cancelled without sending.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_later_answering_candidate_wins_and_cancels_silent_earlier_dial() {
+        let start = tokio::time::Instant::now();
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("silent first")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(50),
+                    result: Ok(()),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("never started")),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = test_endpoints();
+        let obs = crate::OperationObserver::new();
+
+        let cred = pair_with_seam_observed(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+            Some(&obs),
+        )
+        .await
+        .unwrap();
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
+
+        assert_eq!(cred.endpoints.len(), 3);
+        assert_eq!(elapsed, DIRECT_DIAL_STAGGER + Duration::from_millis(50));
+        assert_eq!(obs.dial_attempts(), 2);
+        assert_eq!(obs.direct_successes(), 1);
+        let c = counters.lock().unwrap();
+        assert_eq!(c.started.len(), 2);
+        assert_eq!(c.dropped_in_flight, vec![endpoints[0].clone()]);
+        assert_eq!(c.sent_endpoints, vec![endpoints[1].clone()]);
+    }
+
+    // A journal answering within the stagger interval is the only connection opened.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_fast_first_candidate_is_only_connection_opened() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_millis(80),
+                    result: Ok(()),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(10),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = test_endpoints();
+        let obs = crate::OperationObserver::new();
+
+        let _cred = pair_with_seam_observed(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+            Some(&obs),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(obs.dial_attempts(), 1);
+        assert_eq!(obs.direct_successes(), 1);
+        let c = counters.lock().unwrap();
+        assert_eq!(c.started.len(), 1);
+        assert_eq!(c.started[0].0, endpoints[0]);
+        assert_eq!(c.sent_endpoints, vec![endpoints[0].clone()]);
+        assert!(c.dropped_in_flight.is_empty());
+    }
+
+    // When two candidates connect at the same instant, only one receives the sole
+    // nonce-bearing pair request and the other is dropped without sending.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_concurrent_connections_send_at_most_one_request() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: DIRECT_DIAL_STAGGER + Duration::from_millis(100),
+                    result: Ok(()),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(100),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = vec![endpoint("10.0.0.1", 7657), endpoint("10.0.0.2", 7657)];
+
+        let _cred = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+
+        let c = counters.lock().unwrap();
+        assert_eq!(c.started.len(), 2);
+        assert_eq!(c.sent_endpoints.len(), 1);
+        assert_eq!(c.dropped_in_flight.len(), 1);
+    }
+
+    // A fast failure starts the next candidate right away without waiting the full stagger,
+    // and resets the stagger timer before the one after it.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_fast_failure_advances_immediately_and_resets_stagger() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_millis(20),
+                    result: Err(prepare_error("refused immediately")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("silent second")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(30),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = test_endpoints();
+
+        let _cred = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+
+        let c = counters.lock().unwrap();
+        assert_eq!(
+            c.started,
+            vec![
+                (endpoints[0].clone(), Duration::ZERO),
+                (endpoints[1].clone(), Duration::from_millis(20)),
+                (
+                    endpoints[2].clone(),
+                    Duration::from_millis(20) + DIRECT_DIAL_STAGGER
+                ),
+            ]
+        );
+        assert_eq!(c.sent_endpoints, vec![endpoints[2].clone()]);
+    }
+
+    // proto/session.md § 7: a PairWindowClosed refusal stops remaining dials immediately.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_window_closed_short_circuits_in_flight_and_remaining_dials() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("silent first")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(40),
+                    result: Err(TransportError::PairWindowClosed),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("must not start")),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = test_endpoints();
+
+        let err = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, TransportError::PairWindowClosed));
+        let c = counters.lock().unwrap();
+        assert_eq!(c.started.len(), 2);
+        assert_eq!(c.dropped_in_flight, vec![endpoints[0].clone()]);
+        assert!(c.sent_endpoints.is_empty());
+    }
+
+    // When all dials fail out of order, the returned error is picked in dial order
+    // (not finish order), and an UnknownJournal (wrong-CA peer) outranks unreachable I/O.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_exhausted_error_follows_dial_order_and_ca_mismatch_precedence() {
+        // Case 1: dial 1 finishes before dial 0; dial order says dial 1 is last.
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_secs(3),
+                    result: Err(prepare_error("first slow failure")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(50),
+                    result: Err(TransportError::Tls("second fast failure".into())),
+                },
+            ],
+            successful_send(),
+        );
+        let endpoints = vec![endpoint("10.0.0.1", 7657), endpoint("10.0.0.2", 7657)];
+        let err = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TransportError::Tls(ref msg) if msg == "second fast failure"),
+            "expected dial-order last error, got {err:?}"
+        );
+
+        // Case 2: dial 0 sees a wrong-CA peer (UnknownJournal) and dial 1 times out;
+        // UnknownJournal outranks unreachable I/O regardless of dial or finish order.
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_millis(100),
+                    result: Err(TransportError::UnknownJournal(crate::UnknownJournal {
+                        address: Some("10.0.0.1:7657".into()),
+                        jid: Some("other-jid".into()),
+                    })),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(5),
+                    result: Err(TransportError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "second timed out",
+                    ))),
+                },
+            ],
+            successful_send(),
+        );
+        let err = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TransportError::UnknownJournal(ref u)
+                    if u.address.as_deref() == Some("10.0.0.1:7657")
+            ),
+            "expected UnknownJournal precedence, got {err:?}"
+        );
+    }
+
+    // Cancelling (dropping) a pairing future mid-race stops all in-flight dials, starts
+    // no remaining candidates, and sends no request.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_cancelled_mid_race_starts_no_more_dials_and_sends_nothing() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_secs(5),
+                    result: Ok(()),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(5),
+                    result: Ok(()),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(5),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = test_endpoints();
+        let fields = serde_json::Map::new();
+        let pin = test_journal().pin();
+
+        {
+            let fut = pair_with_seam(
+                &endpoints,
+                "00112233445566778899aabbccddeeff",
+                &pin,
+                "test-device",
+                seam,
+                &fields,
+            );
+            tokio::pin!(fut);
+            // Let dial 0 start and stagger start dial 1, then drop before dial 2 starts.
+            let res =
+                tokio::time::timeout(DIRECT_DIAL_STAGGER + Duration::from_millis(100), &mut fut)
+                    .await;
+            assert!(
+                res.is_err(),
+                "pairing should still be in flight before cancel"
+            );
+        }
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let c = counters.lock().unwrap();
+        assert_eq!(c.started.len(), 2);
+        assert_eq!(c.dropped_in_flight.len(), 2);
+        assert!(c.sent_endpoints.is_empty());
+    }
+
+    // An older dial failing shortly after a newer candidate started must not rob the
+    // newer candidate of its stagger window, whereas the newest dial failing fast while
+    // an older dial hangs still advances immediately.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_older_and_newest_dial_failures_preserve_stagger() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: DIRECT_DIAL_STAGGER + Duration::from_millis(10),
+                    result: Err(prepare_error("older dial failed")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("silent second")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(20),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let endpoints = test_endpoints();
+        let _cred = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            counters.lock().unwrap().started,
+            vec![
+                (endpoints[0].clone(), Duration::ZERO),
+                (endpoints[1].clone(), DIRECT_DIAL_STAGGER),
+                (endpoints[2].clone(), DIRECT_DIAL_STAGGER * 2),
+            ]
+        );
+
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("silent first")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(15),
+                    result: Err(prepare_error("fast second failure")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(20),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let _cred = pair_with_seam(
+            &endpoints,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            counters.lock().unwrap().started,
+            vec![
+                (endpoints[0].clone(), Duration::ZERO),
+                (endpoints[1].clone(), DIRECT_DIAL_STAGGER),
+                (
+                    endpoints[2].clone(),
+                    DIRECT_DIAL_STAGGER + Duration::from_millis(15)
+                ),
+            ]
+        );
+    }
+
+    // Two dials failing at the same instant advance only one candidate, giving that
+    // candidate its full stagger before the fourth starts.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_concurrent_failures_advance_one_candidate_at_a_time() {
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: DIRECT_DIAL_STAGGER + Duration::from_millis(100),
+                    result: Err(prepare_error("dial 0 failed")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(100),
+                    result: Err(prepare_error("dial 1 failed")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_secs(10),
+                    result: Err(prepare_error("silent third")),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(20),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let four = four_endpoints();
+        let _cred = pair_with_seam(
+            &four,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            counters.lock().unwrap().started,
+            vec![
+                (four[0].clone(), Duration::ZERO),
+                (four[1].clone(), DIRECT_DIAL_STAGGER),
+                (
+                    four[2].clone(),
+                    DIRECT_DIAL_STAGGER + Duration::from_millis(100)
+                ),
+                (
+                    four[3].clone(),
+                    DIRECT_DIAL_STAGGER * 2 + Duration::from_millis(100)
+                ),
+            ]
+        );
+    }
+
+    // In TLS 1.3 production traffic, alert 116 (PairWindowClosed) and write failures arrive
+    // inside `connection.send()` after `prepare()` returns Ok. Earlier silent dials must
+    // already be cancelled before `send()`, and remaining candidates must never start.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_send_refusal_and_write_error_after_staggered_win_are_terminal() {
+        for send_err in [
+            TransportError::PairWindowClosed,
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "post-prepare write reset",
+            )),
+        ] {
+            let expect_closed = matches!(send_err, TransportError::PairWindowClosed);
+            let seam = DelayedDirectPairingSeam::new(
+                vec![
+                    DelayedOutcome {
+                        delay: Duration::from_secs(10),
+                        result: Err(prepare_error("silent first")),
+                    },
+                    DelayedOutcome {
+                        delay: Duration::from_millis(30),
+                        result: Ok(()),
+                    },
+                    DelayedOutcome {
+                        delay: Duration::from_secs(10),
+                        result: Err(prepare_error("must not start")),
+                    },
+                ],
+                fixed_send(Err(send_err)),
+            );
+            let counters = seam.counters();
+            let endpoints = test_endpoints();
+
+            let err = pair_with_seam(
+                &endpoints,
+                "00112233445566778899aabbccddeeff",
+                &test_journal().pin(),
+                "test-device",
+                seam,
+                &serde_json::Map::new(),
+            )
+            .await
+            .unwrap_err();
+
+            if expect_closed {
+                assert!(matches!(err, TransportError::PairWindowClosed));
+            } else {
+                assert!(matches!(
+                    err,
+                    TransportError::Io(ref io_err) if io_err.kind() == io::ErrorKind::ConnectionReset
+                ));
+            }
+            let c = counters.lock().unwrap();
+            assert_eq!(c.started.len(), 2);
+            assert_eq!(c.dropped_in_flight, vec![endpoints[0].clone()]);
+            assert_eq!(c.sent_endpoints, vec![endpoints[1].clone()]);
+        }
+    }
+
+    // A single slow candidate (> stagger) dials once without spinning, and a candidate ready
+    // right at the stagger boundary wins without starting a second dial.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pairing_single_slow_candidate_and_exact_stagger_boundary() {
+        let single = vec![endpoint("10.0.0.1", 7657)];
+        let seam = DelayedDirectPairingSeam::new(
+            vec![DelayedOutcome {
+                delay: DIRECT_DIAL_STAGGER * 4,
+                result: Ok(()),
+            }],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let _cred = pair_with_seam(
+            &single,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(counters.lock().unwrap().started.len(), 1);
+
+        let seam = DelayedDirectPairingSeam::new(
+            vec![
+                DelayedOutcome {
+                    delay: DIRECT_DIAL_STAGGER,
+                    result: Ok(()),
+                },
+                DelayedOutcome {
+                    delay: Duration::from_millis(10),
+                    result: Ok(()),
+                },
+            ],
+            successful_send(),
+        );
+        let counters = seam.counters();
+        let pair = vec![endpoint("10.0.0.1", 7657), endpoint("10.0.0.2", 7657)];
+        let _cred = pair_with_seam(
+            &pair,
+            "00112233445566778899aabbccddeeff",
+            &test_journal().pin(),
+            "test-device",
+            seam,
+            &serde_json::Map::new(),
+        )
+        .await
+        .unwrap();
+        let c = counters.lock().unwrap();
+        assert_eq!(c.started.len(), 1);
+        assert_eq!(c.sent_endpoints, vec![pair[0].clone()]);
     }
 }

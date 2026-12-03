@@ -739,7 +739,7 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
 
 fn mint_capability() -> Result<String, BridgeStartError> {
     let mut bytes = [0u8; 32];
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(&mut bytes)
         .map_err(|error| {

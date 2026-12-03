@@ -56,14 +56,14 @@ pub(crate) fn outer_config() -> Arc<ClientConfig> {
             let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             #[expect(
                 clippy::expect_used,
-                reason = "the pinned ring provider is required to support rustls safe default protocol versions"
+                reason = "the pinned aws-lc-rs provider is required to support rustls safe default protocol versions"
             )]
             let config =
                 ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()
-                .expect("ring provider supports rustls safe default protocol versions")
+                .expect("aws-lc-rs provider supports rustls safe default protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             Arc::new(

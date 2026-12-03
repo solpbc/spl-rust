@@ -85,19 +85,20 @@ fn journal_door(ca: &rcgen::Certificate, ca_key: &KeyPair) -> (TlsAcceptor, Vec<
         .unwrap()
         .signed_by(&leaf_key, ca, ca_key)
         .unwrap();
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![
-                    CertificateDer::from(leaf.der().to_vec()),
-                    CertificateDer::from(ca.der().to_vec()),
-                ],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![
+            CertificateDer::from(leaf.der().to_vec()),
+            CertificateDer::from(ca.der().to_vec()),
+        ],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .unwrap();
     (
         TlsAcceptor::from(Arc::new(config)),
         spl_core::ca::sha256(ca.der())[..16].to_vec(),
@@ -115,7 +116,7 @@ fn journal_ca() -> (rcgen::Certificate, KeyPair) {
 }
 
 fn server_config(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> ServerConfig {
-    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -218,12 +219,14 @@ async fn every_mtls_session_is_a_full_handshake_the_journal_checks() {
     let pin = spl_core::ca::sha256(cert.as_ref())[..16].to_vec();
     let checks = Arc::new(AtomicUsize::new(0));
     let server = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(Arc::new(CountingAcceptVerifier(checks.clone())))
-            .with_single_cert(vec![cert], key)
-            .unwrap(),
+        ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(CountingAcceptVerifier(checks.clone())))
+        .with_single_cert(vec![cert], key)
+        .unwrap(),
     );
     let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let client_cert = CertificateParams::new(vec!["transport.test".to_string()])
@@ -287,7 +290,7 @@ fn refusing_server_config(
     key: PrivateKeyDer<'static>,
     error: CertificateError,
 ) -> ServerConfig {
-    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_client_cert_verifier(Arc::new(RejectVerifier(error)))
@@ -1915,16 +1918,17 @@ async fn direct_pair_against_presented_chain(
     Result<spl_transport::credential::Credential, TransportError>,
     usize,
 ) {
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                chain,
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        chain,
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -5534,21 +5538,22 @@ fn journal_door_requiring_client_auth(
         .unwrap()
         .signed_by(&leaf_key, ca, ca_key)
         .unwrap();
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(Arc::new(RejectVerifier(
-                CertificateError::ApplicationVerificationFailure,
-            )))
-            .with_single_cert(
-                vec![
-                    CertificateDer::from(leaf.der().to_vec()),
-                    CertificateDer::from(ca.der().to_vec()),
-                ],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_client_cert_verifier(Arc::new(RejectVerifier(
+        CertificateError::ApplicationVerificationFailure,
+    )))
+    .with_single_cert(
+        vec![
+            CertificateDer::from(leaf.der().to_vec()),
+            CertificateDer::from(ca.der().to_vec()),
+        ],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .unwrap();
     (
         TlsAcceptor::from(Arc::new(config)),
         spl_core::ca::sha256(ca.der())[..16].to_vec(),

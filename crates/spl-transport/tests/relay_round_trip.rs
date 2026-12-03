@@ -77,7 +77,7 @@ fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 }
 
 fn server_config(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> ServerConfig {
-    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -989,7 +989,7 @@ async fn handle_combined_connection(
     }
 }
 
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "the copied relay harness must return tungstenite's full upgrade rejection response"
 )]
@@ -1233,7 +1233,7 @@ fn deterministic_bytes(len: usize) -> Vec<u8> {
     clippy::too_many_lines,
     reason = "the cycle assertion keeps the relay, mobile, and loopback milestones in one ordered test"
 )]
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "the WebSocket upgrade callbacks use tungstenite's required full rejection response type"
 )]
@@ -1502,7 +1502,7 @@ async fn stopped_home_relay_ignores_incoming_without_opening_a_tunnel() {
     running.abort();
 }
 
-#[expect(
+#[allow(
     clippy::result_large_err,
     reason = "the copied relay harness must construct tungstenite's full upgrade rejection response"
 )]
@@ -1918,7 +1918,7 @@ impl ClientCertVerifier for RefusingClientVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1927,13 +1927,14 @@ impl ClientCertVerifier for RefusingClientVerifier {
 fn refusing_home_with_pin(error: rustls::CertificateError) -> (Vec<u8>, TlsAcceptor) {
     let (cert, key) = self_signed();
     let pin = spl_core::ca::sha256(cert.as_ref())[..16].to_vec();
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(Arc::new(RefusingClientVerifier(error)))
-            .with_single_cert(vec![cert], key)
-            .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_client_cert_verifier(Arc::new(RefusingClientVerifier(error)))
+    .with_single_cert(vec![cert], key)
+    .unwrap();
     (pin, TlsAcceptor::from(Arc::new(config)))
 }
 

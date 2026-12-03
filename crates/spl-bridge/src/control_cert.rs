@@ -112,7 +112,7 @@ impl ResolvesServerCert for ControlCertResolver {
 pub fn control_server_tls_config(
     resolver: Arc<ControlCertResolver>,
 ) -> Result<ServerConfig, RustlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -141,7 +141,7 @@ pub fn validate_control_certified_key(
     }
     let leaf_der = chain.first().ok_or(ControlCertError::InvalidCertificate)?;
 
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(key)
         .map_err(|_| ControlCertError::InvalidPrivateKey)?;
     let certified_key = CertifiedKey::new(chain.to_vec(), signing_key);
     certified_key

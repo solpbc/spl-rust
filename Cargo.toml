@@ -37,11 +37,6 @@ expect_used = "warn"
 [workspace.dependencies]
 spl-core = { path = "crates/spl-core", version = "0.1.0" }
 spl-home = { path = "crates/spl-home", version = "0.1.0" }
-# Crypto/transport pins mirror the configuration the shipping Windows client
-# already runs: the `ring` provider with default features off. This is a
-# correctness-and-review-surface choice first (one audited provider across every
-# consumer, no aws-lc-rs C toolchain in the graph); the smaller binary is a
-# consequence, not the reason.
 # argon2 backs the journal-mark derivation (`spl-core::mark`), matching the
 # version `solstone-journal` already runs server-side; pure Rust, no C build
 # script, so it does not disturb spl-core's cross-target `cargo check` purity
@@ -57,9 +52,9 @@ jsonwebtoken = { version = "11", default-features = false, features = ["rust_cry
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "pkcs8", "alloc"] }
 ppp = "2.3"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
-rustls = { version = ">=0.23.18", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
-rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -67,7 +62,7 @@ thiserror = "2"
 time = { version = "0.3", default-features = false, features = ["parsing"] }
 socket2 = { version = "0.6.5", default-features = false }
 tokio = { version = "1", default-features = false }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "__rustls-tls"] }
 tracing = "0.1"
 webpki-roots = "1"

@@ -89,7 +89,7 @@ async fn start_mock_tls_server(
     let certs = spl_bridge::pem_certificate_chain(&cert_pem).unwrap();
     let key = spl_bridge::pem_private_key(&key_pem).unwrap();
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -593,7 +593,7 @@ async fn ac16_activate_waits_for_the_bridge_to_apply_the_reload() {
         before: certified(&gen1_cert_pem, &gen1_key_pem),
         after: certified(&gen2_cert_pem, &gen2_key_pem),
     });
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

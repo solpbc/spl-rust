@@ -286,7 +286,7 @@ impl ServerCertVerifier for TrustAllPairingVerifier {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Client config for the **certless pairing** handshake: pins the CA-fp prefix,

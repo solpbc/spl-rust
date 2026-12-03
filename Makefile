@@ -48,16 +48,16 @@ deny:
 # toolchain, no Apple SDK. Adding a C-dependent or platform-bound crate to
 # spl-core turns this red, which is exactly the intent.
 #
-# spl-transport is checked on the host only. It pulls `ring`, whose C build
+# spl-transport is checked on the host only. It pulls `aws-lc-sys`, whose C build
 # script needs a real cross toolchain, and aarch64-apple-darwin cannot be built
 # from a non-Apple host at all. Cross-target *compilation* proof for the
 # transport tier belongs to each consumer's own release rail, which has the right
 # hosts; `cargo deny`'s [graph] targets already proves the dependency graph
 # resolves for all four here.
-# spl-home is likewise host-only. It pulls rustls/ring, whose C build script
+# spl-home is likewise host-only. It pulls rustls/aws-lc-rs, whose C build script
 # needs the same real cross toolchain as spl-transport.
 # spl-bridge is likewise host-only because its relay control plane pulls
-# rustls/ring and therefore needs the same real cross toolchain.
+# rustls/aws-lc-rs and therefore needs the same real cross toolchain.
 CONSUMER_TARGETS = x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
 
 targets:

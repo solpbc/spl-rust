@@ -117,7 +117,7 @@ mod tests {
         let leaf = leaf_signed_by(&home);
         let verifier = crate::tls::CaFpPinVerifier {
             prefix: spl_core::ca::sha256(home_der.as_ref())[..16].to_vec(),
-            provider: std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+            provider: std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         };
         let name = rustls::pki_types::ServerName::try_from("spl.local").unwrap();
         assert!(

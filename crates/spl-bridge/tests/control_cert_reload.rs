@@ -133,6 +133,17 @@ fn generate_leaf(
     (cert_der, key_der, cert_pem, key_pem)
 }
 
+fn classical_connector(roots: RootCertStore) -> TlsConnector {
+    let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+    classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let classical_client = ClientConfig::builder_with_provider(Arc::new(classical))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(classical_client))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac1_spawned_binary_sighup_reload_preserves_connections() {
     let temp = TempDir::new("ac1-sighup");
@@ -204,6 +215,10 @@ async fn ac1_spawned_binary_sighup_reload_preserves_connections() {
         .unwrap();
 
     let (_, conn_initial) = tls_stream_initial.get_ref();
+    assert_eq!(
+        conn_initial.negotiated_key_exchange_group().unwrap().name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
     let presented_initial = conn_initial.peer_certificates().unwrap().first().unwrap();
     assert_eq!(presented_initial.as_ref(), initial_cert_der.as_ref());
 
@@ -217,6 +232,9 @@ async fn ac1_spawned_binary_sighup_reload_preserves_connections() {
         .expect("kill -HUP failed");
     assert!(kill_status.success());
 
+    // A client offering only X25519 can also establish a new session after reload.
+    let connector = classical_connector(roots);
+
     // Wait until new TLS handshake presents updated cert
     let mut presented_updated_matched = false;
     for _ in 0..50 {
@@ -225,6 +243,10 @@ async fn ac1_spawned_binary_sighup_reload_preserves_connections() {
             && let Ok(tls_stream_updated) = connector.connect(server_name.clone(), stream).await
         {
             let (_, conn_updated) = tls_stream_updated.get_ref();
+            assert_eq!(
+                conn_updated.negotiated_key_exchange_group().unwrap().name(),
+                rustls::NamedGroup::X25519
+            );
             if let Some(cert) = conn_updated.peer_certificates().and_then(|c| c.first())
                 && cert.as_ref() == updated_cert_der.as_ref()
             {

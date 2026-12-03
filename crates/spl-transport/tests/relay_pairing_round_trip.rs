@@ -83,7 +83,7 @@ fn leaf_config_presenting(signer: &TestCa, presented_ca: &TestCa) -> ServerConfi
         .extended_key_usages
         .push(ExtendedKeyUsagePurpose::ServerAuth);
     let cert = params.signed_by(&key, &signer.cert, &signer.key).unwrap();
-    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

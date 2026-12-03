@@ -30,7 +30,7 @@ Application layers stay with the consuming product: observer registration and se
 ## Requirements
 
 - Rust 1.95+ (the floor is the lowest consuming product's toolchain)
-- No system TLS library — `rustls` with the `ring` provider, no C toolchain in the graph
+- TLS uses rustls with the aws-lc-rs provider. Building the transport crates requires a C toolchain.
 
 ## Build and test
 

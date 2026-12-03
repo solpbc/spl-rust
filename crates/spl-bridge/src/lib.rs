@@ -92,7 +92,7 @@ pub fn server_tls_config(
     certificate_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, BridgeError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| BridgeError::TlsConfiguration)?
@@ -1324,6 +1324,8 @@ mod tests {
     ) -> Result<ClientObservation, io::Error> {
         let (mut client, server) = tcp_pair().await?;
         client.write_all(&client_hello_for(hostname)).await?;
+        // Start the virtual clock measurement after the real socket becomes readable.
+        server.readable().await?;
         let started = tokio::time::Instant::now();
         let task = tokio::spawn(handle_client(
             server,

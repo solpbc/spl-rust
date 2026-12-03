@@ -1051,6 +1051,46 @@ async fn every_carrier_checks_the_device_certificate_even_when_the_dialer_offers
     }
 }
 
+#[tokio::test]
+async fn authenticated_home_negotiates_hybrid_and_accepts_a_classical_device() {
+    let fixture = fixture();
+    let home = config(&fixture, verifier(fixture.ca.clone()));
+    let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
+    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let mut roots = RootCertStore::empty();
+    roots.add(fixture.ca.clone()).unwrap();
+    let classical_client =
+        rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(fixture.client_chain.clone(), fixture.client_key.clone_key())
+            .unwrap();
+
+    for (client, expected) in [
+        (client_config(&fixture), rustls::NamedGroup::X25519MLKEM768),
+        (classical_client, rustls::NamedGroup::X25519),
+    ] {
+        let (dialer_io, home_io) = tokio::io::duplex(64 * 1024);
+        let connector = TlsConnector::from(Arc::new(client));
+        let (dialer, accepted) = tokio::join!(
+            connector.connect(ServerName::try_from("spl.local").unwrap(), dialer_io),
+            HomeConnection::accept(home_io, home.clone()),
+        );
+        let dialer = dialer.unwrap();
+        let _home = accepted.unwrap();
+        assert_eq!(
+            dialer
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn tls13_session_tickets_remain_enabled_by_default() {
     let fixture = fixture();

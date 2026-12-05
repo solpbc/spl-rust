@@ -113,8 +113,11 @@ pub(crate) fn build_server_config(
     private_key: PrivateKeyDer<'static>,
     client_cert_verifier: Arc<dyn ClientCertVerifier>,
 ) -> Result<ServerConfig, crate::HomeError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    ServerConfig::builder_with_provider(provider)
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::SECP384R1];
+    ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| crate::HomeError::TlsConfig)?
         .with_client_cert_verifier(client_cert_verifier)

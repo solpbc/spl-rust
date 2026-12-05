@@ -1051,42 +1051,93 @@ async fn every_carrier_checks_the_device_certificate_even_when_the_dialer_offers
     }
 }
 
-#[tokio::test]
-async fn authenticated_home_negotiates_hybrid_and_accepts_a_classical_device() {
-    let fixture = fixture();
-    let home = config(&fixture, verifier(fixture.ca.clone()));
-    let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
-    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+fn device_client_with_groups(
+    fixture: &Fixture,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> rustls::ClientConfig {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = groups;
     let mut roots = RootCertStore::empty();
     roots.add(fixture.ca.clone()).unwrap();
-    let classical_client =
-        rustls::ClientConfig::builder_with_provider(Arc::new(classical_provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(fixture.client_chain.clone(), fixture.client_key.clone_key())
-            .unwrap();
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(fixture.client_chain.clone(), fixture.client_key.clone_key())
+        .unwrap()
+}
 
-    for (client, expected) in [
-        (client_config(&fixture), rustls::NamedGroup::X25519MLKEM768),
-        (classical_client, rustls::NamedGroup::X25519),
+#[tokio::test]
+async fn authenticated_home_negotiates_hybrid_or_retries_for_p384() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+    use rustls::{HandshakeKind, NamedGroup};
+
+    let fixture = fixture();
+    let home = config(&fixture, verifier(fixture.ca.clone()));
+    let server = home.server_config().unwrap();
+    let groups: Vec<_> = server
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(groups, [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    for (client, group, handshake) in [
+        (client_config(&fixture), 0x11ec, HandshakeKind::Full),
+        (
+            device_client_with_groups(&fixture, vec![X25519, SECP256R1, SECP384R1]),
+            0x0018,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
     ] {
-        let (dialer_io, home_io) = tokio::io::duplex(64 * 1024);
+        let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (carrier, _) = listener.accept().await.unwrap();
         let connector = TlsConnector::from(Arc::new(client));
         let (dialer, accepted) = tokio::join!(
-            connector.connect(ServerName::try_from("spl.local").unwrap(), dialer_io),
-            HomeConnection::accept(home_io, home.clone()),
+            connector.connect(ServerName::try_from("spl.local").unwrap(), tcp),
+            HomeConnection::accept(carrier, home.clone()),
         );
         let dialer = dialer.unwrap();
         let _home = accepted.unwrap();
+        let tls = dialer.get_ref().1;
         assert_eq!(
-            dialer
-                .get_ref()
-                .1
-                .negotiated_key_exchange_group()
-                .unwrap()
-                .name(),
-            expected
+            u16::from(tls.negotiated_key_exchange_group().unwrap().name()),
+            group
+        );
+        assert_eq!(tls.handshake_kind(), Some(handshake));
+    }
+}
+
+#[tokio::test]
+async fn authenticated_home_refuses_only_x25519_or_p256() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519};
+    let fixture = fixture();
+    let home = config(&fixture, verifier(fixture.ca.clone()));
+    for groups in [vec![X25519], vec![SECP256R1], vec![X25519, SECP256R1]] {
+        let connector = TlsConnector::from(Arc::new(device_client_with_groups(&fixture, groups)));
+        let (dialer_io, home_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(home.server_config().unwrap()));
+        let (dialer, server) = tokio::join!(
+            connector.connect(ServerName::try_from("spl.local").unwrap(), dialer_io),
+            acceptor.accept(home_io),
+        );
+        assert!(dialer.is_err());
+        let err = server.expect_err("no acceptable group");
+        assert!(
+            matches!(
+                err.get_ref()
+                    .and_then(|err| err.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::PeerIncompatible(
+                    rustls::PeerIncompatible::NoKxGroupsInCommon
+                ))
+            ),
+            "{err}"
         );
     }
 }

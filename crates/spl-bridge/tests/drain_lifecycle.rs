@@ -319,6 +319,8 @@ struct BackoffTestingAcceptor {
 }
 
 impl AcceptProvider for BackoffTestingAcceptor {
+    type Stream = TcpStream;
+
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         let count = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if Some(count) == self.succeed_on_attempt {

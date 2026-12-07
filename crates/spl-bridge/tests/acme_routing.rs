@@ -86,6 +86,8 @@ fn generate_leaf(
 struct PanicConnector;
 
 impl ControlConnector for PanicConnector {
+    type Stream = TcpStream;
+
     async fn connect(&self, target: SocketAddr) -> io::Result<TcpStream> {
         unreachable!("unexpected connector dial to target: {target}");
     }
@@ -95,6 +97,8 @@ impl ControlConnector for PanicConnector {
 struct FailingConnector;
 
 impl ControlConnector for FailingConnector {
+    type Stream = TcpStream;
+
     async fn connect(&self, _target: SocketAddr) -> io::Result<TcpStream> {
         Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,

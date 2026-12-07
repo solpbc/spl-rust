@@ -541,6 +541,8 @@ struct CountingAcceptor {
 }
 
 impl AcceptProvider for CountingAcceptor {
+    type Stream = TcpStream;
+
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         let (stream, addr) = self.listener.accept().await?;
         self.accepts.fetch_add(1, Ordering::SeqCst);

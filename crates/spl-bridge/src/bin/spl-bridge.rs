@@ -179,12 +179,11 @@ async fn run() -> Result<(), RunError> {
     )
     .map_err(|_| String::from("invalid --jwks-url"))?;
 
-    let control_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|_| String::from("could not bind internal control listener"))?;
-    let control_dial_target = control_listener
-        .local_addr()
-        .map_err(|_| String::from("could not inspect internal control listener"))?;
+    let (control_acceptor, control_connector) = spl_bridge::duplex_control_channel(
+        spl_bridge::DEFAULT_CONTROL_CHANNEL_CAPACITY,
+        spl_bridge::DEFAULT_CONTROL_DUPLEX_BYTES,
+    );
+    let control_dial_target = SocketAddr::from(([127, 0, 0, 1], 0));
     let client_listener = TcpListener::bind(options.client_listen)
         .await
         .map_err(|_| String::from("could not bind --client-listen"))?;
@@ -196,7 +195,7 @@ async fn run() -> Result<(), RunError> {
     let shutdown_rx_client = shutdown_tx.subscribe();
 
     let mut control_handle = tokio::spawn(run_control_listener(
-        control_listener,
+        control_acceptor,
         Arc::new(tls_config),
         registry.clone(),
         authenticator,
@@ -210,7 +209,7 @@ async fn run() -> Result<(), RunError> {
         control_dial_target,
         options.acme_tls_alpn_target,
         spl_bridge::sni::DEFAULT_READ_DEADLINE,
-        TokioControlConnector,
+        control_connector,
         TokioControlConnector,
         shutdown_rx_client,
     ));

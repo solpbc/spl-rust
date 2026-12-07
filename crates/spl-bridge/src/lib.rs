@@ -13,6 +13,7 @@
 use std::future::Future;
 use std::io::{self, BufReader, Cursor};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,9 +21,9 @@ use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{SockRef, TcpKeepalive};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
 pub mod control_cert;
@@ -392,31 +393,54 @@ impl BridgeLogEvent {
     }
 }
 
+/// Default bounded capacity of the in-process control-splice handoff channel.
+pub const DEFAULT_CONTROL_CHANNEL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
+
+/// Default per-direction byte buffer for each in-process control-splice [`DuplexStream`].
+pub const DEFAULT_CONTROL_DUPLEX_BYTES: NonZeroUsize =
+    NonZeroUsize::MIN.saturating_add(64 * 1024 - 1);
+
 /// Abstract provider for listener accept loops.
 pub trait AcceptProvider {
+    /// Stream type yielded for each accepted connection.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
     /// Accept one incoming stream and remote address.
-    fn accept(&mut self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send;
+    fn accept(&mut self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
+
+    /// Returns `true` when `error` denotes permanent closure of the acceptor rather than a
+    /// transient accept failure.
+    fn is_permanent_close(&self, _error: &io::Error) -> bool {
+        false
+    }
 }
 
 /// Real TCP listener implementation of [`AcceptProvider`].
 pub struct TcpListenerAcceptor(pub TcpListener);
 
 impl AcceptProvider for TcpListenerAcceptor {
+    type Stream = TcpStream;
+
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         self.0.accept().await
     }
 }
 
 impl AcceptProvider for TcpListener {
+    type Stream = TcpStream;
+
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         TcpListener::accept(self).await
     }
 }
 
-/// Abstract TCP connector for control splices and ACME targets.
+/// Abstract stream connector for control splices and ACME targets.
 pub trait ControlConnector: Clone + Send + Sync + 'static {
+    /// Stream type returned for each completed connection.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
     /// Connect to `target` asynchronously.
-    fn connect(&self, target: SocketAddr) -> impl Future<Output = io::Result<TcpStream>> + Send;
+    fn connect(&self, target: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
 /// Real TCP stream connector implementing [`ControlConnector`].
@@ -424,9 +448,79 @@ pub trait ControlConnector: Clone + Send + Sync + 'static {
 pub struct TokioControlConnector;
 
 impl ControlConnector for TokioControlConnector {
+    type Stream = TcpStream;
+
     async fn connect(&self, target: SocketAddr) -> io::Result<TcpStream> {
         TcpStream::connect(target).await
     }
+}
+
+/// In-process [`AcceptProvider`] receiving paired [`DuplexStream`] control connections.
+pub struct DuplexControlAcceptor {
+    rx: mpsc::Receiver<DuplexStream>,
+}
+
+impl AcceptProvider for DuplexControlAcceptor {
+    type Stream = DuplexStream;
+
+    async fn accept(&mut self) -> io::Result<(DuplexStream, SocketAddr)> {
+        self.rx.recv().await.map_or_else(
+            || {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "internal control channel closed",
+                ))
+            },
+            |stream| Ok((stream, SocketAddr::from(([127, 0, 0, 1], 0)))),
+        )
+    }
+
+    fn is_permanent_close(&self, _error: &io::Error) -> bool {
+        true
+    }
+}
+
+/// In-process [`ControlConnector`] that hands fresh [`DuplexStream`] pairs to a paired
+/// [`DuplexControlAcceptor`].
+///
+/// The `target` socket address passed to [`ControlConnector::connect`] is ignored because the
+/// handoff stays entirely inside the current process.
+#[derive(Clone)]
+pub struct DuplexControlConnector {
+    tx: mpsc::Sender<DuplexStream>,
+    buffer_bytes: NonZeroUsize,
+}
+
+impl ControlConnector for DuplexControlConnector {
+    type Stream = DuplexStream;
+
+    async fn connect(&self, _target: SocketAddr) -> io::Result<DuplexStream> {
+        let permit = self.tx.reserve().await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "internal control listener closed",
+            )
+        })?;
+        let (client_end, server_end) = tokio::io::duplex(self.buffer_bytes.get());
+        permit.send(server_end);
+        Ok(client_end)
+    }
+}
+
+/// Create a bounded in-process rendezvous channel connecting [`run_client_listener`] to
+/// [`run_control_listener`] without opening a loopback TCP socket.
+///
+/// Using [`NonZeroUsize`] prevents zero-capacity channel panics and zero-byte duplex stalls at
+/// compile time.
+pub fn duplex_control_channel(
+    capacity: NonZeroUsize,
+    buffer_bytes: NonZeroUsize,
+) -> (DuplexControlAcceptor, DuplexControlConnector) {
+    let (tx, rx) = mpsc::channel(capacity.get());
+    (
+        DuplexControlAcceptor { rx },
+        DuplexControlConnector { tx, buffer_bytes },
+    )
 }
 
 /// Helper for sleep backoff interruptible by shutdown token.
@@ -465,15 +559,21 @@ pub async fn run_control_listener<A>(
 
         let (stream, _peer) = tokio::select! {
             accept_result = acceptor.accept() => {
-                if let Ok(pair) = accept_result {
-                    backoff = INITIAL_ACCEPT_BACKOFF;
-                    pair
-                } else {
-                    BridgeLogEvent::ControlListenerAcceptFailed.emit();
-                    if accept_backoff_sleep(&mut backoff, &mut shutdown_rx).await {
+                match accept_result {
+                    Ok(pair) => {
+                        backoff = INITIAL_ACCEPT_BACKOFF;
+                        pair
+                    }
+                    Err(error) if acceptor.is_permanent_close(&error) => {
                         break;
                     }
-                    continue;
+                    Err(_) => {
+                        BridgeLogEvent::ControlListenerAcceptFailed.emit();
+                        if accept_backoff_sleep(&mut backoff, &mut shutdown_rx).await {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
             res = shutdown_rx.changed() => {
@@ -538,6 +638,8 @@ pub async fn run_control_listener<A>(
             }
         });
     }
+
+    drop(acceptor);
 
     let drain_completed = tokio::time::timeout(DRAIN_BUDGET, async {
         while join_set.join_next().await.is_some() {}
@@ -609,7 +711,7 @@ pub async fn run_client_listener<A, C, AC>(
     acme_connector: AC,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) where
-    A: AcceptProvider + Send + 'static,
+    A: AcceptProvider<Stream = TcpStream> + Send + 'static,
     C: ControlConnector,
     AC: ControlConnector,
 {
@@ -961,6 +1063,8 @@ mod tests {
     struct NeverReadyControlConnector(Arc<Notify>);
 
     impl ControlConnector for NeverReadyControlConnector {
+        type Stream = TcpStream;
+
         fn connect(
             &self,
             _target: SocketAddr,

@@ -817,6 +817,7 @@ struct PersistentFrameEvent {
     stream_id: u32,
     flags: u8,
     payload_len: usize,
+    reset_code: Option<u8>,
     cumulative_data: usize,
 }
 
@@ -977,6 +978,10 @@ async fn handle_persistent_carrier(
                             stream_id: frame.stream_id,
                             flags: frame.flags,
                             payload_len: frame.payload.len(),
+                            reset_code: match frame.payload.as_slice() {
+                                [code] if frame.flags == FLAG_RESET => Some(*code),
+                                _ => None,
+                            },
                             cumulative_data: cumulative,
                         })
                         .unwrap();
@@ -4348,6 +4353,131 @@ async fn journal_bridge_shutdown_waits_for_head_and_credit_blocked_requests() {
             .is_err(),
         "no stream activity may continue after shutdown returns"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_cancels_an_idle_response_after_a_local_reset() {
+    // Framing, stream lifecycle: RESET(CANCEL) ends the corresponding mux stream.
+    let (handle, mut server) = start_bridge_with_persistent_server().await;
+    let port = handle.port();
+    let cookie = cap_cookie(&capability_from(&handle));
+    for (method, target, body) in [
+        ("GET", "/idle", &b""[..]),
+        ("POST", "/uploaded", &b"complete"[..]),
+        ("GET", "/sse/events", &b""[..]),
+    ] {
+        let mut local = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        write_bridge_request(
+            &mut local,
+            method,
+            target,
+            Some(loopback_host(port)),
+            Some(cookie.clone()),
+            &[],
+            body,
+        )
+        .await;
+        let request = server.next_request().await;
+        if target == "/sse/events" {
+            server.send_sse_head(request.stream_id);
+            let mut status = [0; 12];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                local.read_exact(&mut status),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&status, b"HTTP/1.1 200");
+        }
+        local.set_zero_linger().unwrap();
+        drop(local);
+        loop {
+            let frame = server.next_frame().await;
+            if frame.flags == FLAG_RESET {
+                assert_eq!(frame.carrier_index, request.carrier_index);
+                assert_eq!(frame.stream_id, request.stream_id);
+                assert_eq!(frame.reset_code, Some(RESET_CANCEL));
+                break;
+            }
+        }
+    }
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_preserves_the_response_after_a_request_half_close() {
+    let (handle, mut server) = start_bridge_with_persistent_server().await;
+    let port = handle.port();
+    let cookie = cap_cookie(&capability_from(&handle));
+    for trailing in [false, true] {
+        let mut local = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        write_bridge_request(
+            &mut local,
+            "GET",
+            "/first",
+            Some(loopback_host(port)),
+            Some(cookie.clone()),
+            &[],
+            b"",
+        )
+        .await;
+        let request = server.next_request().await;
+        loop {
+            let frame = server.next_frame().await;
+            if frame.stream_id == request.stream_id && frame.flags & FLAG_CLOSE != 0 {
+                break;
+            }
+        }
+        if trailing {
+            local
+                .write_all(b"GET /second HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        local.shutdown().await.unwrap();
+        // No additional request bytes or RESET should reach the journal while it is idle.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                loop {
+                    let frame = server.next_frame().await;
+                    if frame.flags & (FLAG_DATA | FLAG_RESET) != 0 && frame.stream_id != 0 {
+                        break;
+                    }
+                }
+            })
+            .await
+            .is_err()
+        );
+        server.send_http(request.stream_id, "200 OK", b"first response");
+        let mut response = Vec::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            local.read_to_end(&mut response),
+        )
+        .await
+        .unwrap();
+        // Closing a socket with unread pipelined bytes can reset it after the first response.
+        if let Err(error) = result {
+            assert!(
+                trailing && error.kind() == std::io::ErrorKind::ConnectionReset,
+                "{error}"
+            );
+        }
+        assert_eq!(response_status(&response), 200);
+        assert_eq!(response_body(&response), "first response");
+        assert!(matches!(
+            server.requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    handle.shutdown_and_wait().await;
     server.abort();
 }
 

@@ -1148,7 +1148,7 @@ enum BodyAdvanceError {
 enum DriverInput {
     Body(Result<BodyAdvance, BodyAdvanceError>),
     Upstream(Option<StreamItem>),
-    Shutdown,
+    Cancel,
 }
 
 enum ResponseControl {
@@ -1488,7 +1488,10 @@ async fn forward_upstream(
         ),
     )
     .await;
-    let opened = match opened {
+    let OpenedStream {
+        body,
+        response: mut rx,
+    } = match opened {
         None => return,
         Some(Ok(opened)) => opened,
         Some(Err(error)) => {
@@ -1502,31 +1505,39 @@ async fn forward_upstream(
             return;
         }
     };
-    let OpenedStream {
-        body,
-        response: mut rx,
-    } = opened;
     let (mut read, write) = stream.into_split();
     let mut upload = LocalBodyUpload::new(body, request.body_prefix, request.declared_body_len);
     let mut forwarder = ResponseForwarder::new(write, runtime, request.head, request.response_mode);
+    let mut watch_client = true;
+    let mut probe = [0u8; 1];
     let completed = loop {
         let input = if upload.is_active() {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => DriverInput::Shutdown,
+                _ = shutdown.changed() => DriverInput::Cancel,
                 item = rx.recv() => DriverInput::Upstream(item),
                 result = upload.advance(&mut read) => DriverInput::Body(result),
             }
         } else {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => DriverInput::Shutdown,
+                _ = shutdown.changed() => DriverInput::Cancel,
                 item = rx.recv() => DriverInput::Upstream(item),
+                result = read.peek(&mut probe), if watch_client => match result {
+                    // FIN can be SHUT_WR. Pipelined bytes belong to no request we serve.
+                    // Leave either alone and disarm the persistent read readiness.
+                    Ok(_) => {
+                        watch_client = false;
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => DriverInput::Cancel,
+                },
             }
         };
 
         let item = match input {
-            DriverInput::Shutdown => {
+            DriverInput::Cancel => {
                 upload.stop();
                 rx.cancel();
                 return;

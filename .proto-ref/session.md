@@ -148,7 +148,7 @@ The home's `spl.tunnel` task opens `GET /session/listen` to `spl-relay` immediat
 
 ### 2. dial — mobile opens when the owner opens the app
 
-When the owner opens the solstone mobile app and the app foregrounds, the mobile opens `GET /session/dial?instance=<id>` to `spl-relay`, carrying the device token. The relay validates the token and the matching `instance_id`, mints a `tunnel_id`, and records the mobile's WS as one half of the (not yet complete) tunnel.
+When the owner opens the solstone app and the app foregrounds, the mobile opens `GET /session/dial?instance=<id>` to `spl-relay`, carrying the device token. The relay validates the token and the matching `instance_id`, mints a `tunnel_id`, and records the mobile's WS as one half of the (not yet complete) tunnel.
 
 ### 3. pair signal — relay tells the home
 
@@ -209,6 +209,10 @@ A home that regenerated its CA does **not** land here either. It sends no refusa
 **Stopping ends the credential, not the data.** A client that stops retrying under any branch above, or discards its credential, MUST NOT discard application data still awaiting delivery as part of doing so. That data is not bound to a pairing: once the client is paired again, it MUST deliver that data to whichever journal it is then paired with.
 
 **Only an alert that arrives after the client has confirmed the home and sent its Finished is a verdict.** The client MUST check the home's certificate against the pinned CA ([`pairing.md`](pairing.md)) inside the handshake, before it sends its own Finished, not after the connection is up. In TLS 1.3 the home checks the client certificate after that Finished, so its refusal reaches the client on the first read that follows, under keys the confirmed home holds. An alert that arrives before both conditions hold is not authenticated: any peer on the path can forge one. A client MUST NOT act on it under this section; it is an ordinary handshake failure and is retried like one. Otherwise anyone who can answer at a device's saved address, or sit where the relay sits, could unpair that device with a single forged `access_denied`.
+
+**A direct pairing connection outside a pairing window.** A device that is pairing has no client certificate yet, so it connects without one ([`pairing.md`](pairing.md)). A home admits a direct connection without a client certificate only while a direct pairing window is open. Outside one it requires a client certificate in the handshake, so a connection that presents none is refused with `certificate_required` (116). That refusal follows the client's Finished, so the rule above applies: a client that checked the home's certificate against the CA pin in its pairing link is reading the home's own answer. The client SHOULD tell the owner that the pairing window is closed and a fresh link is needed, and MUST NOT present the refusal as a home it could not reach. The answer covers the home, not one address, so the client SHOULD NOT go on to the link's other addresses. The same alert on a connection where the client has not confirmed the home is an ordinary handshake failure.
+
+⚠ Some TLS stacks report `certificate_required` (116) and `certificate_unknown` (46) to the application as one status. On a connection that presented no client certificate the home has no certificate to fail to check, so a client on such a stack MAY read that status as this refusal, on a connection where it confirmed the home. Any other alert on a pairing connection stays an ordinary failure.
 
 **A peer that is not the paired home.** When the certificate a peer presents does not chain to the pinned CA, the client ends the handshake itself. The home has said nothing, so none of the branches above apply: the client MUST NOT count this toward the last branch, and MUST NOT stop retrying because of it. It SHOULD tell the owner at once that something it could not confirm as their home answered, and where it answered: the direct address, or the relay. Until a handshake with the home completes on any path, that notice SHOULD also offer a re-pair while the client keeps retrying.
 
@@ -332,7 +336,7 @@ The mobile dial-turned-tunnel WS disconnects on:
 - App backgrounding (iOS suspends after 20 s grace; the WS naturally drops).
 - Network change (wifi ↔ cellular).
 - TLS-handshake failure.
-- `spl-relay` deploy.
+- A relay update that resets the active Durable Object.
 
 Except where § 7 says to stop retrying, the mobile reconnects on next owner-visible activity (foreground, scroll, tap). Backoff is: 1 s, then 5 s, then 10 s, capped at 30 s, with the same ±25% jitter. Connection establishment alone does not reset backoff. The dialer retains its current attempt until a tunnel generation remains connected without transport or keepalive failure for 60 s; only then does the next automatic reconnect start again at 1 s. An explicit owner-initiated start or stop begins a fresh backoff sequence. The home and mobile use different delay schedules, but the same demonstrated-stability reset condition. The mobile's UX handles "Reconnecting…" / "Offline" banners.
 
@@ -348,18 +352,11 @@ The waiting-phase timeout is owned by the client and is out of scope for the rel
 
 ## deploy-disconnect
 
-Every `spl-relay` Worker redeploy disconnects every WebSocket. This is a CF property of the Hibernatable WebSocket API — the new code version cannot inherit live sockets from the old version.
+The relay uses Cloudflare’s WebSocket Hibernation API. If the Durable Object hibernates, its sockets can stay connected across a code update. Under Cloudflare’s default strategy, an active object can defer the update for up to five minutes. An object that stays active can reset and disconnect its sockets. Deferral is best effort. [Cloudflare’s code update strategy](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
 
-Behavior:
+If the tunnel disconnects, either peer may see 1006 (abnormal closure) or 1012 (service restart). Both peers follow the backoff rules above. On the next dial, the relay issues a new `tunnel_id` and the home opens a fresh tunnel WebSocket for the incoming connection. The stored pairing credentials survive the disconnect.
 
-- Both sides lose their WebSocket connection. A peer may observe 1006 (abnormal closure) or 1012 (service restart); a deploy does not guarantee a clean closing handshake.
-- Both sides reconnect per the backoff rules above.
-- **Pair state is not preserved.** All in-flight `tunnel_id`s are invalidated. The mobile's next dial mints a new `tunnel_id`; the home opens a fresh tunnel WS in response to the new `incoming`.
-- **Pairing material is preserved.** The home's CA, the mobile's client cert, the device tokens, and the service tokens all survive — they live in their respective stores, not in the Worker. **No re-enrollment is required.**
-
-Acceptance criterion: clients reconnect within 10 seconds of a Worker redeploy without requiring re-pair. This requires a client recovery test against a relay restart or deploy. The relay's Worker integration tests alone do not establish a client recovery time.
-
-Operational implication: deploy cadence on `spl-relay` is low. We don't ship features weekly. Every deploy is a customer-visible blip; only ship when it's worth that.
+Test recovery with a relay restart or update that closes the home listener and both ends of an established tunnel. Verify that the listener and tunnel reconnect within 10 seconds of the disconnect using the existing pairing. A deployment that preserves the socket does not exercise this recovery path.
 
 ## cardinality
 

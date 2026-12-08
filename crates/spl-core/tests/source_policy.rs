@@ -103,11 +103,15 @@ fn protocol_mirror_has_exact_pinned_contents() -> Result<(), Box<dyn Error>> {
         ),
         (
             "session.md",
-            "8d79d35bcc5f8ffede315235f1eb3621e96a402caea5e89cd7be2034bd239eac",
+            "44b92ba391b8996141e8445dbb2a71c11dd516d0a7bfce5d1b8d11c1a9f84cb5",
+        ),
+        (
+            "spl2.md",
+            "9162a7c13f92d8ac56eac483e96b6a21abbeae32b2b9b9ebc0666d395ef93a12",
         ),
         (
             "tokens.md",
-            "9a5dadfe0af64eb8b1f081d00846744e5d2b1199b6155543b61ef7574589a026",
+            "aa89f083331d59890d0fb9fc2ac560ec8e8a5e45118d4103d52a44e983204c25",
         ),
     ];
     let actual = fs::read_dir(&mirror)?

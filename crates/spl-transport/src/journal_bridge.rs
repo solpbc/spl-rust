@@ -4,7 +4,8 @@
 //! Hand-rolled configurable loopback proxy for consumer HTTP traffic.
 //!
 //! The default policy preserves the paired journal dashboard behavior:
-//! ephemeral port, capability gate, streaming `GET /sse/events`, and an 8 MiB
+//! ephemeral port, capability gate with single-use browser bootstrap tokens
+//! ([`BootstrapMode::OneTimeToken`]), streaming `GET /sse/events`, and an 8 MiB
 //! request-body limit. The capability and the exact loopback `Host` are the
 //! whole admission check: a caller holding the capability is the consumer's own
 //! code, so every method and every header the bridge does not reserve is
@@ -12,15 +13,19 @@
 //! bridge-reserved header stripping applies either way.
 //!
 //! A consumer that has already authenticated a local peer by other means, such
-//! as a same-account Unix socket or named pipe, hands each accepted stream to
-//! [`AuthenticatedConnections::serve`]. Those streams share the TCP path's
-//! framing, carrier and cancellation, skip the capability and `Host` checks, and
-//! never count as browser contact. Only they may `POST` to
-//! [`BROWSER_GRANT_ROUTE`] to mint a link a browser can open: a single-use
-//! bootstrap URL under a one-time policy, or the plain URL when the gate is off.
-//! Loopback TCP callers get no grants, and authenticated streams get no
-//! bootstrap. One known difference from TCP: once an authenticated client has
-//! closed its write side, its disconnect is noticed at the next response write.
+//! as a same-account Unix socket, named pipe, or in-process duplex stream,
+//! hands each accepted stream to [`AuthenticatedConnections::serve`]. Those
+//! streams share the TCP path's framing, carrier and cancellation, skip the
+//! capability and `Host` checks, and never count as browser contact. Consumers
+//! that need only authenticated streams and no loopback TCP listener can start
+//! a listenerless bridge with [`start_authenticated`]. On TCP-bound bridges,
+//! authenticated streams may `POST` to [`BROWSER_GRANT_ROUTE`] to mint a link a
+//! browser can open: a single-use bootstrap URL under a one-time policy, or the
+//! plain URL when the gate is off. Loopback TCP callers get no grants,
+//! listenerless bridges return `409` on grants, and authenticated streams get
+//! no bootstrap. One known difference from TCP: once an authenticated client
+//! has closed its write side, its disconnect is noticed at the next response
+//! write.
 //!
 //! Requests use known-length framing: at most one valid `Content-Length` (absent
 //! means no body) and no `Transfer-Encoding`. Request bodies are streamed through
@@ -238,10 +243,11 @@ pub enum CapabilityGate {
 /// How browser requests obtain the existing bridge capability cookie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BootstrapMode {
-    /// Preserve the reusable capability URL for consumers that have not opted in.
-    #[default]
+    /// Opt-in reusable capability URL for legacy tests or callers that explicitly
+    /// choose static bootstrap.
     StaticCapability,
-    /// Accept only fresh, single-use, thirty-second browser authorization tokens.
+    /// Default: accept only fresh, single-use, thirty-second browser authorization tokens.
+    #[default]
     OneTimeToken,
 }
 
@@ -337,7 +343,7 @@ pub struct LocalResponse {
 /// protocol's handshake-refusal rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalBridgeStatus {
-    /// Whether the loopback listener task has not exited.
+    /// Whether the bridge accept loop has not exited.
     pub listener_active: bool,
     /// Whether the listener has accepted at least one TCP connection.
     pub contacted: bool,
@@ -587,7 +593,7 @@ impl Default for BridgePolicy {
         Self {
             port: 0,
             capability_gate: CapabilityGate::Enabled,
-            bootstrap_mode: BootstrapMode::StaticCapability,
+            bootstrap_mode: BootstrapMode::OneTimeToken,
             stream_response: Arc::new(|head| head.method == "GET" && head.path() == "/sse/events"),
             local_response: Arc::new(|_, _| None),
             attribution_headers: Arc::new(|_| Vec::new()),
@@ -628,6 +634,103 @@ pub struct JournalBridgeConfig {
     pub endpoint_hosts: Vec<String>,
     /// Listener, authorization, streaming, header, and request-size behavior.
     pub policy: BridgePolicy,
+}
+
+/// Consumer-owned inputs used to start one listenerless authenticated-only journal bridge.
+///
+/// Serves only streams passed to [`AuthenticatedConnections::serve`]; binds no
+/// loopback TCP listener, mints no loopback capability, and issues no browser
+/// grants.
+#[expect(
+    clippy::type_complexity,
+    reason = "the policy hooks keep their complete synchronous per-request signatures visible"
+)]
+pub struct AuthenticatedBridgeConfig {
+    /// Header policy and carrier dialer for the paired consumer identity.
+    pub opener: Arc<dyn CarrierOpener>,
+    /// Product-selected cookie and header names used by bridge transforms.
+    pub bridge_names: BridgeNames,
+    /// Predicate selecting responses that are delivered incrementally.
+    pub stream_response: Arc<dyn Fn(&RequestHead) -> bool + Send + Sync>,
+    /// Optionally answer a request without opening an upstream stream.
+    pub local_response:
+        Arc<dyn Fn(&RequestHead, &JournalBridgeStatus) -> Option<LocalResponse> + Send + Sync>,
+    /// Produce attribution headers from the unfiltered request.
+    pub attribution_headers: Arc<dyn Fn(&RequestHead) -> Vec<(String, String)> + Send + Sync>,
+    /// Maximum request body accepted from a local client.
+    pub max_request_body_bytes: usize,
+}
+
+impl AuthenticatedBridgeConfig {
+    /// Construct a listenerless bridge configuration with the default streaming,
+    /// local-response, attribution, and request-size settings.
+    pub fn new(opener: Arc<dyn CarrierOpener>, bridge_names: BridgeNames) -> Self {
+        let defaults = BridgePolicy::default();
+        Self {
+            opener,
+            bridge_names,
+            stream_response: defaults.stream_response,
+            local_response: defaults.local_response,
+            attribution_headers: defaults.attribution_headers,
+            max_request_body_bytes: defaults.max_request_body_bytes,
+        }
+    }
+}
+
+/// Running listenerless authenticated-only journal bridge and its shutdown controls.
+///
+/// Binds zero loopback TCP sockets and serves only streams handed to
+/// [`AuthenticatedConnections::serve`].
+pub struct AuthenticatedBridgeHandle {
+    authenticated: AuthenticatedConnections,
+    status: SharedStatus,
+    shutdown: oneshot::Sender<()>,
+    join: JoinHandle<JournalBridgeStatus>,
+}
+
+impl AuthenticatedBridgeHandle {
+    /// Return cloneable read access to this bridge's status.
+    pub fn status_reader(&self) -> JournalBridgeStatusReader {
+        JournalBridgeStatusReader {
+            status: self.status.clone(),
+        }
+    }
+
+    /// Return one coherent owned bridge-status snapshot.
+    pub fn status(&self) -> JournalBridgeStatus {
+        status_snapshot(&self.status)
+    }
+
+    /// Subscribe to ordered status transitions without a snapshot/subscription race.
+    pub fn subscribe_status(&self) -> JournalBridgeStatusSubscription {
+        status_subscription(&self.status)
+    }
+
+    /// Return the handle that serves consumer-authenticated local streams.
+    pub fn authenticated_connections(&self) -> AuthenticatedConnections {
+        self.authenticated.clone()
+    }
+
+    /// Request shutdown without waiting for the bridge task to exit.
+    pub fn begin_shutdown(self) {
+        let _ = self.shutdown.send(());
+    }
+
+    /// Request shutdown, wait for every accepted request task, and return the
+    /// final quiescent status.
+    pub async fn shutdown_and_wait(self) -> JournalBridgeStatus {
+        let Self {
+            status,
+            shutdown,
+            join,
+            ..
+        } = self;
+        let _ = shutdown.send(());
+        match join.await {
+            Ok(snapshot) => snapshot,
+            Err(_) => status_snapshot(&status),
+        }
+    }
 }
 
 /// Running loopback journal bridge and its shutdown controls.
@@ -735,7 +838,8 @@ impl JournalBridgeHandle {
         self.authenticated.clone()
     }
 
-    /// Return the issuer when this bridge opted into one-time browser links.
+    /// Return the issuer when this bridge uses one-time browser links (the
+    /// default when the capability gate is enabled).
     pub fn browser_authorizer(&self) -> Option<BrowserAuthorizer> {
         self.browser_authorizer.clone()
     }
@@ -797,6 +901,14 @@ impl CapabilityState {
     }
 }
 
+struct LoopbackState {
+    capability: CapabilityState,
+    browser_authorizer: Option<BrowserAuthorizer>,
+    port: u16,
+    journal_hosts: Vec<String>,
+    loopback_origin: String,
+}
+
 #[expect(
     clippy::type_complexity,
     reason = "the runtime retains the public policy hook signatures without adapter types"
@@ -804,17 +916,26 @@ impl CapabilityState {
 struct BridgeRuntime {
     carrier: Arc<MuxCarrier>,
     status: SharedStatus,
-    capability: CapabilityState,
-    browser_authorizer: Option<BrowserAuthorizer>,
-    port: u16,
-    journal_hosts: Vec<String>,
-    loopback_origin: String,
+    loopback: Option<LoopbackState>,
     bridge_names: BridgeNames,
     stream_response: Arc<dyn Fn(&RequestHead) -> bool + Send + Sync>,
     local_response:
         Arc<dyn Fn(&RequestHead, &JournalBridgeStatus) -> Option<LocalResponse> + Send + Sync>,
     attribution_headers: Arc<dyn Fn(&RequestHead) -> Vec<(String, String)> + Send + Sync>,
     max_request_body_bytes: usize,
+}
+
+impl BridgeRuntime {
+    fn response_headers(&self, upstream: &[(String, String)]) -> Vec<(String, String)> {
+        let (journal_hosts, loopback_origin) = match self.loopback.as_ref() {
+            Some(loopback) => (
+                loopback.journal_hosts.as_slice(),
+                loopback.loopback_origin.as_str(),
+            ),
+            None => (&[][..], ""),
+        };
+        bridge::response_headers(upstream, journal_hosts, loopback_origin, &self.bridge_names)
+    }
 }
 
 #[derive(Debug)]
@@ -887,11 +1008,13 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
     let runtime = Arc::new(BridgeRuntime {
         carrier,
         status: status.clone(),
-        capability: capability.clone(),
-        browser_authorizer: browser_authorizer.clone(),
-        port,
-        journal_hosts,
-        loopback_origin: format!("http://127.0.0.1:{port}"),
+        loopback: Some(LoopbackState {
+            capability: capability.clone(),
+            browser_authorizer: browser_authorizer.clone(),
+            port,
+            journal_hosts,
+            loopback_origin: format!("http://127.0.0.1:{port}"),
+        }),
         bridge_names,
         stream_response,
         local_response,
@@ -905,7 +1028,7 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
     let listener_guard = ListenerActiveGuard::new(status.clone());
     let join = tokio::spawn(accept_loop(
         Listeners {
-            tcp: listener,
+            tcp: Some(listener),
             authenticated: authenticated_rx,
         },
         shutdown_rx,
@@ -927,6 +1050,64 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
         shutdown,
         join,
     })
+}
+
+/// Start a listenerless bridge serving only consumer-authenticated local streams.
+///
+/// Binds zero loopback TCP sockets, mints no loopback capability, and issues no
+/// browser grants. Consumers hand already-authenticated streams (such as an
+/// in-process `tokio::io::duplex` pair or a same-account IPC stream) to
+/// [`AuthenticatedBridgeHandle::authenticated_connections`].
+///
+/// # Panics
+///
+/// Panics if called outside a Tokio runtime context.
+pub fn start_authenticated(config: AuthenticatedBridgeConfig) -> AuthenticatedBridgeHandle {
+    let AuthenticatedBridgeConfig {
+        opener,
+        bridge_names,
+        stream_response,
+        local_response,
+        attribution_headers,
+        max_request_body_bytes,
+    } = config;
+    let status = new_status();
+    let carrier = Arc::new(MuxCarrier::new(opener, status.clone()));
+    let runtime = Arc::new(BridgeRuntime {
+        carrier,
+        status: status.clone(),
+        loopback: None,
+        bridge_names,
+        stream_response,
+        local_response,
+        attribution_headers,
+        max_request_body_bytes,
+    });
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let (connection_shutdown, connection_shutdown_rx) = watch::channel(false);
+    let (authenticated_tx, authenticated_rx) = mpsc::channel(AUTHENTICATED_QUEUE);
+
+    let listener_guard = ListenerActiveGuard::new(status.clone());
+    let join = tokio::spawn(accept_loop(
+        Listeners {
+            tcp: None,
+            authenticated: authenticated_rx,
+        },
+        shutdown_rx,
+        connection_shutdown,
+        connection_shutdown_rx,
+        runtime,
+        listener_guard,
+    ));
+
+    AuthenticatedBridgeHandle {
+        authenticated: AuthenticatedConnections {
+            sender: authenticated_tx,
+        },
+        status,
+        shutdown,
+        join,
+    }
 }
 
 fn mint_capability() -> Result<String, BridgeStartError> {
@@ -954,8 +1135,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 /// Every source of connections the accept loop serves.
 struct Listeners {
-    tcp: TcpListener,
+    tcp: Option<TcpListener>,
     authenticated: mpsc::Receiver<Box<dyn AuthenticatedStream>>,
+}
+
+async fn accept_tcp(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn accept_loop(
@@ -971,13 +1161,15 @@ async fn accept_loop(
         mut authenticated,
     } = listeners;
     let mut requests = JoinSet::new();
+    let mut authenticated_open = true;
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => {
                 break;
             }
             Some(_) = requests.join_next(), if !requests.is_empty() => {}
-            accepted = listener.accept() => {
+            accepted = accept_tcp(listener.as_ref()), if listener.is_some() => {
                 let Ok((stream, _)) = accepted else {
                     continue;
                 };
@@ -990,7 +1182,11 @@ async fn accept_loop(
                     connection_shutdown_rx.clone(),
                 ));
             }
-            Some(stream) = authenticated.recv() => {
+            incoming = authenticated.recv(), if authenticated_open => {
+                let Some(stream) = incoming else {
+                    authenticated_open = false;
+                    continue;
+                };
                 let request_guard = ActiveRequestGuard::new(runtime.status.clone(), false);
                 requests.spawn(handle_conn(
                     stream,
@@ -1056,12 +1252,17 @@ async fn handle_conn<S: LocalIo>(
         return;
     }
 
-    let bootstrap_capability = match admission {
-        Admission::Loopback => runtime.capability.bootstrap_capability(request_head.path()),
+    let bootstrap = match admission {
+        Admission::Loopback => runtime.loopback.as_ref().and_then(|loopback| {
+            loopback
+                .capability
+                .bootstrap_capability(request_head.path())
+                .map(|capability| (loopback, capability))
+        }),
         Admission::Authenticated => None,
     };
 
-    if let Some(capability) = bootstrap_capability {
+    if let Some((loopback, capability)) = bootstrap {
         log_local_request(&request_head, "bootstrap");
         let _ = until_shutdown(
             &mut shutdown,
@@ -1069,9 +1270,9 @@ async fn handle_conn<S: LocalIo>(
                 &mut stream,
                 &request_head,
                 capability,
-                runtime.port,
+                loopback.port,
                 &runtime.bridge_names,
-                runtime.browser_authorizer.as_ref(),
+                loopback.browser_authorizer.as_ref(),
             ),
         )
         .await;
@@ -1190,20 +1391,23 @@ fn admit(
     request_head: &RequestHead,
     runtime: &BridgeRuntime,
 ) -> Result<(), RejectReason> {
-    match (admission, &runtime.capability) {
+    match (admission, runtime.loopback.as_ref()) {
         // The consumer authenticated this stream's OS peer before handing it over.
         (Admission::Authenticated, _) => Ok(()),
-        (Admission::Loopback, CapabilityState::Enabled(capability)) => bridge::authorize(
-            request_head,
-            capability.as_bytes(),
-            runtime.port,
-            &runtime.bridge_names,
-        ),
-        (Admission::Loopback, CapabilityState::Disabled) => {
-            // A gate-off host failure deliberately retains the
-            // local_capability_reject category below for diagnostic stability.
-            bridge::check_loopback_host(request_head, runtime.port)
-        }
+        (Admission::Loopback, Some(loopback)) => match &loopback.capability {
+            CapabilityState::Enabled(capability) => bridge::authorize(
+                request_head,
+                capability.as_bytes(),
+                loopback.port,
+                &runtime.bridge_names,
+            ),
+            CapabilityState::Disabled => {
+                // A gate-off host failure deliberately retains the
+                // local_capability_reject category below for diagnostic stability.
+                bridge::check_loopback_host(request_head, loopback.port)
+            }
+        },
+        (Admission::Loopback, None) => Err(RejectReason::BadHost),
     }
 }
 
@@ -1249,8 +1453,12 @@ async fn handle_browser_grant<S: LocalIo>(
         write_local(stream, 400, b"bad request", "text/plain").await;
         return;
     };
-    let url = match (&runtime.capability, runtime.browser_authorizer.as_ref()) {
-        (CapabilityState::Disabled, _) => format!("{}{destination}", runtime.loopback_origin),
+    let Some(loopback) = runtime.loopback.as_ref() else {
+        write_local(stream, 409, b"no loopback listener", "text/plain").await;
+        return;
+    };
+    let url = match (&loopback.capability, loopback.browser_authorizer.as_ref()) {
+        (CapabilityState::Disabled, _) => format!("{}{destination}", loopback.loopback_origin),
         (CapabilityState::Enabled(_), Some(authorizer)) => {
             let Ok(url) = authorizer.issue_validated_url(&destination) else {
                 write_local(stream, 500, b"internal error", "text/plain").await;
@@ -1603,12 +1811,7 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
             return ResponseControl::Continue;
         }
 
-        let headers = bridge::response_headers(
-            &head.headers,
-            &self.runtime.journal_hosts,
-            &self.runtime.loopback_origin,
-            &self.runtime.bridge_names,
-        );
+        let headers = self.runtime.response_headers(&head.headers);
         // A finite streamed body keeps the length the journal declared, so a
         // caller can tell a body that ended early from a complete one. A body
         // with no declared length, such as an event stream, stays delimited by
@@ -1763,12 +1966,7 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
             .await;
             return;
         }
-        let headers = bridge::response_headers(
-            &head.headers,
-            &self.runtime.journal_hosts,
-            &self.runtime.loopback_origin,
-            &self.runtime.bridge_names,
-        );
+        let headers = self.runtime.response_headers(&head.headers);
         let body = if self.request_head.method == "HEAD" {
             &[][..]
         } else {
@@ -1938,12 +2136,7 @@ async fn write_early_failure<W: AsyncWrite + Unpin>(
     request_head: &RequestHead,
     head: &spl_core::mux::HttpHead,
 ) {
-    let headers = bridge::response_headers(
-        &head.headers,
-        &runtime.journal_hosts,
-        &runtime.loopback_origin,
-        &runtime.bridge_names,
-    );
+    let headers = runtime.response_headers(&head.headers);
     let content_length = if request_head.method == "HEAD" {
         upstream_content_length(&head.headers).unwrap_or(0)
     } else {
@@ -2227,7 +2420,8 @@ mod tests {
 
         assert_eq!(port, 0);
         assert_eq!(capability_gate, CapabilityGate::Enabled);
-        assert_eq!(bootstrap_mode, BootstrapMode::StaticCapability);
+        assert_eq!(BootstrapMode::default(), BootstrapMode::OneTimeToken);
+        assert_eq!(bootstrap_mode, BootstrapMode::OneTimeToken);
         assert_eq!(max_request_body_bytes, 8 * 1024 * 1024);
 
         let request = |method: &str, target: &str| RequestHead {

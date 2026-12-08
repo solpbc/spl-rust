@@ -312,9 +312,11 @@ async fn start_relay_bridge(
 
 fn capability_from(handle: &journal_bridge::JournalBridgeHandle) -> String {
     handle
-        .bootstrap_url()
+        .capability_cookie()
         .expect("default bridge has capability")
-        .split_once("cap=")
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
         .map(|(_, cap)| cap.to_string())
         .unwrap()
 }

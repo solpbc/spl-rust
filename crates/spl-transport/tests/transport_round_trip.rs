@@ -723,9 +723,11 @@ async fn start_bridge_with_policy(
 
 fn capability_from(handle: &journal_bridge::JournalBridgeHandle) -> String {
     handle
-        .bootstrap_url()
+        .capability_cookie()
         .expect("default bridge has capability")
-        .split_once("cap=")
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
         .map(|(_, cap)| cap.to_string())
         .unwrap()
 }
@@ -778,7 +780,9 @@ async fn start_bridge_with_sse(
     (handle, server)
 }
 
-async fn start_bridge_with_counting_upstream() -> (
+async fn start_bridge_with_counting_upstream_policy(
+    policy: BridgePolicy,
+) -> (
     journal_bridge::JournalBridgeHandle,
     Arc<AtomicUsize>,
     JoinHandle<()>,
@@ -801,8 +805,16 @@ async fn start_bridge_with_counting_upstream() -> (
             }
         }
     });
-    let handle = start_bridge(transport_credential(pin, upstream_port)).await;
+    let handle = start_bridge_with_policy(transport_credential(pin, upstream_port), policy).await;
     (handle, accepts, task)
+}
+
+async fn start_bridge_with_counting_upstream() -> (
+    journal_bridge::JournalBridgeHandle,
+    Arc<AtomicUsize>,
+    JoinHandle<()>,
+) {
+    start_bridge_with_counting_upstream_policy(BridgePolicy::default()).await
 }
 
 struct PersistentRequest {
@@ -1031,9 +1043,7 @@ async fn handle_persistent_carrier(
     }
 }
 
-async fn start_bridge_with_persistent_server_policy(
-    policy: BridgePolicy,
-) -> (journal_bridge::JournalBridgeHandle, PersistentBridgeServer) {
+async fn start_persistent_server() -> (PersistentBridgeServer, Credential) {
     let (cert, key) = self_signed();
     let pin = spl_core::ca::sha256(cert.as_ref())[..16].to_vec();
     let acceptor = TlsAcceptor::from(Arc::new(server_config(cert, key)));
@@ -1068,9 +1078,7 @@ async fn start_bridge_with_persistent_server_policy(
             }
         }
     });
-    let handle = start_bridge_with_policy(transport_credential(pin, upstream_port), policy).await;
     (
-        handle,
         PersistentBridgeServer {
             accepts,
             requests: request_rx,
@@ -1079,7 +1087,16 @@ async fn start_bridge_with_persistent_server_policy(
             writes: write_tx,
             task,
         },
+        transport_credential(pin, upstream_port),
     )
+}
+
+async fn start_bridge_with_persistent_server_policy(
+    policy: BridgePolicy,
+) -> (journal_bridge::JournalBridgeHandle, PersistentBridgeServer) {
+    let (server, credential) = start_persistent_server().await;
+    let handle = start_bridge_with_policy(credential, policy).await;
+    (handle, server)
 }
 
 async fn raw_bridge_request(
@@ -2102,7 +2119,11 @@ async fn direct_pairing_key_mismatch_is_terminal_after_first_written_request() {
     reason = "the copied cookie assertion keeps its format arguments aligned with the exact expected header bytes"
 )]
 async fn journal_bridge_bootstrap_sets_cookie_and_rejects_wrong_cap() {
-    let (handle, _accepts, upstream) = start_bridge_with_counting_upstream().await;
+    let (handle, _accepts, upstream) = start_bridge_with_counting_upstream_policy(BridgePolicy {
+        bootstrap_mode: journal_bridge::BootstrapMode::StaticCapability,
+        ..BridgePolicy::default()
+    })
+    .await;
     let port = handle.port();
     let cap = capability_from(&handle);
 
@@ -4018,12 +4039,19 @@ async fn journal_bridge_carrier_death_redials_without_replaying_failed_stream() 
 async fn journal_bridge_binds_loopback_and_serves_on_reported_port() {
     let (handle, _accepts, upstream) = start_bridge_with_counting_upstream().await;
     let port = handle.port();
-    let cap = capability_from(&handle);
+    let one_time_url = handle
+        .browser_authorizer()
+        .expect("default policy enables one-time bootstrap")
+        .issue_url()
+        .unwrap();
+    let target = one_time_url
+        .strip_prefix(&format!("http://127.0.0.1:{port}"))
+        .unwrap();
 
     let response = raw_bridge_request(
         port,
         "GET",
-        &format!("{}?cap={cap}", spl_core::bridge::BOOTSTRAP_ROUTE),
+        target,
         Some(loopback_host(port)),
         None,
         &[],
@@ -6203,5 +6231,162 @@ async fn an_idle_authenticated_stream_is_cancelled_at_the_next_write_after_its_c
     }
     let status = handle.shutdown_and_wait().await;
     assert_eq!(status.active_requests, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn listenerless_authenticated_bridge_forwards_concurrent_uploads_and_attribution() {
+    let (mut server, credential) = start_persistent_server().await;
+    let client = Arc::new(TransportClient::new(credential, None).unwrap());
+    let mut config = journal_bridge::AuthenticatedBridgeConfig::new(
+        Arc::new(TestOpener { client }),
+        neutral_bridge_names(),
+    );
+    config.attribution_headers = Arc::new(|_| {
+        vec![
+            ("Accept-Language".into(), "en-US".into()),
+            ("X-Attribution".into(), "in-process".into()),
+        ]
+    });
+    let handle = journal_bridge::start_authenticated(config);
+    let connections = handle.authenticated_connections();
+
+    // Concurrent requests + attribution + reserved-header stripping + body forwarding.
+    let mut clients = Vec::new();
+    for index in 0..4 {
+        let connections = connections.clone();
+        clients.push(tokio::spawn(async move {
+            let (mut local, server_io) = tokio::io::duplex(64 * 1024);
+            connections.serve(server_io).await.unwrap();
+            let target = format!("/opt/{index}");
+            let body = format!("payload-{index}");
+            write_bridge_request(
+                &mut local,
+                "POST",
+                &target,
+                Some("ignored.invalid".into()),
+                None,
+                &[(TEST_OBSERVER_HEADER_NAME, "forged"), ("X-Custom", "kept")],
+                body.as_bytes(),
+            )
+            .await;
+            local.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                local.read_to_end(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            response
+        }));
+    }
+
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        received.push(server.next_request().await);
+    }
+    assert_eq!(handle.status().active_requests, 4);
+    assert!(!handle.status().contacted);
+    for req in &received {
+        let text = String::from_utf8_lossy(&req.bytes);
+        assert!(text.contains("Accept-Language: en-US\r\n"), "{text}");
+        assert!(text.contains("X-Attribution: in-process\r\n"), "{text}");
+        assert!(text.contains("x-custom: kept\r\n"), "{text}");
+        assert!(
+            !text.contains("forged"),
+            "reserved observer header must be stripped: {text}"
+        );
+        server.send_http(req.stream_id, "200 OK", b"ok");
+    }
+    for client in clients {
+        let response = client.await.unwrap();
+        assert_eq!(response_status(&response), 200);
+        assert_eq!(response_body(&response), "ok");
+    }
+
+    let final_status = handle.shutdown_and_wait().await;
+    assert!(!final_status.listener_active);
+    assert!(!final_status.contacted);
+    assert_eq!(final_status.active_requests, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn listenerless_authenticated_bridge_preserves_redirects_and_cancels_uploads() {
+    let (mut server, credential) = start_persistent_server().await;
+    let client = Arc::new(TransportClient::new(credential, None).unwrap());
+    let handle =
+        journal_bridge::start_authenticated(journal_bridge::AuthenticatedBridgeConfig::new(
+            Arc::new(TestOpener { client }),
+            neutral_bridge_names(),
+        ));
+    let connections = handle.authenticated_connections();
+
+    // Redirects from upstream are not rewritten to a bogus 127.0.0.1:0 origin.
+    let (mut redir_client, redir_server) = tokio::io::duplex(64 * 1024);
+    connections.serve(redir_server).await.unwrap();
+    write_bridge_request(&mut redir_client, "GET", "/redir", None, None, &[], b"").await;
+    redir_client.shutdown().await.unwrap();
+    let redir_req = server.next_request().await;
+    server.send_stream_head(
+        redir_req.stream_id,
+        "302 Found",
+        &[
+            ("Location", "http://spl.local/target"),
+            ("Content-Length", "0"),
+        ],
+    );
+    server.close_stream(redir_req.stream_id);
+    let mut redir_resp = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        redir_client.read_to_end(&mut redir_resp),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let redir_text = response_text(&redir_resp);
+    assert!(
+        redir_text.contains("location: http://spl.local/target\r\n")
+            || redir_text.contains("Location: http://spl.local/target\r\n"),
+        "listenerless bridge must leave upstream redirect untouched: {redir_text}"
+    );
+
+    // Upload cancellation resets the upstream stream without completing the declared body.
+    let declared = INITIAL_WINDOW * 2;
+    let (mut cancel_client, cancel_server) = tokio::io::duplex(64 * 1024);
+    connections.serve(cancel_server).await.unwrap();
+    cancel_client
+        .write_all(
+            format!("POST /cancel HTTP/1.1\r\nContent-Length: {declared}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    cancel_client
+        .write_all(&vec![b'Q'; 64 * 1024])
+        .await
+        .unwrap();
+    cancel_client.flush().await.unwrap();
+    let stream_id = loop {
+        let frame = server.next_frame().await;
+        if frame.stream_id > redir_req.stream_id && frame.flags & FLAG_DATA != 0 {
+            break frame.stream_id;
+        }
+    };
+    drop(cancel_client);
+    let stopped_at = loop {
+        let event = server.next_frame().await;
+        if event.stream_id == stream_id && event.flags & FLAG_RESET != 0 {
+            break event.cumulative_data;
+        }
+    };
+    assert!(stopped_at < declared);
+
+    let final_status = handle.shutdown_and_wait().await;
+    assert!(!final_status.listener_active);
+    assert!(!final_status.contacted);
+    assert_eq!(final_status.active_requests, 0);
     server.abort();
 }

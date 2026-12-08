@@ -19,8 +19,9 @@ use spl_core::bridge::BridgeNames;
 use spl_transport::TransportError;
 use spl_transport::client::DialedCarrier;
 use spl_transport::journal_bridge::{
-    self, BROWSER_GRANT_ROUTE, BridgePolicy, BridgeStopped, CapabilityGate, CarrierOpener,
-    JournalBridgeConfig, JournalBridgeHandle, JournalBridgeStatus, LocalResponse,
+    self, AuthenticatedBridgeConfig, AuthenticatedConnections, BROWSER_GRANT_ROUTE, BootstrapMode,
+    BridgePolicy, BridgeStopped, CapabilityGate, CarrierOpener, JournalBridgeConfig,
+    JournalBridgeHandle, JournalBridgeStatus, LocalResponse,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -131,6 +132,17 @@ fn response_status(response: &[u8]) -> u16 {
         .expect("response status")
 }
 
+fn capability_from(handle: &JournalBridgeHandle) -> String {
+    handle
+        .capability_cookie()
+        .expect("bridge has capability")
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_string())
+        .expect("capability cookie value")
+}
+
 #[tokio::test]
 async fn contacted_flips_on_first_accept_before_http_parse() {
     let handle = journal_bridge::start(JournalBridgeConfig {
@@ -200,21 +212,31 @@ async fn journal_bridge_local_response_is_authorized_and_uses_coherent_status() 
     .await
     .expect("bridge start");
     let port = handle.port();
-    let capability = handle
-        .bootstrap_url()
-        .and_then(|url| url.split_once("cap=").map(|(_, value)| value.to_string()))
-        .expect("default capability");
+    assert!(handle.bootstrap_url().is_none());
+    let capability = capability_from(&handle);
+    let authorizer = handle
+        .browser_authorizer()
+        .expect("default policy enables one-time browser authorizer");
 
     let rejected = raw_request(port, "/_status", None).await;
     assert_eq!(response_status(&rejected), 403);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let bootstrap = raw_request(
+    // Default policy refuses static ?cap= bootstrap URLs.
+    let static_refused = raw_request(
         port,
         &format!("{}?cap={capability}", spl_core::bridge::BOOTSTRAP_ROUTE),
         None,
     )
     .await;
+    assert_eq!(response_status(&static_refused), 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let one_time_url = authorizer.issue_url().expect("one-time bootstrap URL");
+    let one_time_target = one_time_url
+        .strip_prefix(&format!("http://127.0.0.1:{port}"))
+        .expect("loopback origin");
+    let bootstrap = raw_request(port, one_time_target, None).await;
     assert_eq!(response_status(&bootstrap), 302);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -263,10 +285,7 @@ async fn access_denied_setup_latches_and_short_circuits_later_requests() {
     .await
     .expect("bridge start");
     let port = handle.port();
-    let capability = handle
-        .bootstrap_url()
-        .and_then(|url| url.split_once("cap=").map(|(_, value)| value.to_string()))
-        .expect("default capability");
+    let capability = capability_from(&handle);
     let cookie = format!("test-journal-cap={capability}");
 
     let first = raw_request(port, "/healthz", Some(&cookie)).await;
@@ -339,8 +358,7 @@ async fn current_device_mutations_require_bridge_capability_on_actual_listener()
     })
     .await
     .unwrap();
-    let bootstrap = handle.bootstrap_url().unwrap();
-    let capability = bootstrap.split_once("cap=").unwrap().1;
+    let capability = capability_from(&handle);
     let cookie = format!("test-journal-cap={capability}");
     for method in ["PUT", "DELETE"] {
         for path in [
@@ -566,14 +584,13 @@ async fn start_counting_bridge(policy: BridgePolicy) -> (JournalBridgeHandle, Ar
 }
 
 /// One request over a consumer-authenticated stream: no Host and no cookie.
-async fn authenticated_request(
-    handle: &JournalBridgeHandle,
+async fn authenticated_request_via(
+    connections: &AuthenticatedConnections,
     method: &str,
     target: &str,
 ) -> Vec<u8> {
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    handle
-        .authenticated_connections()
+    connections
         .serve(server)
         .await
         .expect("bridge accepts the stream");
@@ -587,6 +604,15 @@ async fn authenticated_request(
         .expect("authenticated response")
         .unwrap();
     response
+}
+
+/// One request over a consumer-authenticated stream: no Host and no cookie.
+async fn authenticated_request(
+    handle: &JournalBridgeHandle,
+    method: &str,
+    target: &str,
+) -> Vec<u8> {
+    authenticated_request_via(&handle.authenticated_connections(), method, target).await
 }
 
 fn response_body(response: &[u8]) -> String {
@@ -705,7 +731,44 @@ async fn a_grant_on_an_open_bridge_is_the_plain_url_and_a_static_bridge_refuses(
     assert_eq!(response_body(&with_path), format!("{origin}/x?y=1"));
     handle.shutdown_and_wait().await;
 
-    let (handle, _) = start_counting_bridge(BridgePolicy::default()).await;
+    // Default policy uses OneTimeToken: POST /_bridge/browser-grant mints a single-use token URL.
+    let (default_handle, _) = start_counting_bridge(BridgePolicy::default()).await;
+    assert!(default_handle.bootstrap_url().is_none());
+    assert!(default_handle.browser_authorizer().is_some());
+    let default_grant = authenticated_request(&default_handle, "POST", BROWSER_GRANT_ROUTE).await;
+    assert_eq!(response_status(&default_grant), 200);
+    let default_origin = format!("http://127.0.0.1:{}", default_handle.port());
+    let default_url = response_body(&default_grant);
+    let default_link = default_url
+        .strip_prefix(&default_origin)
+        .expect("default grant names loopback origin");
+    assert!(default_link.starts_with("/_bridge/bootstrap?token="));
+    assert_eq!(
+        response_status(&raw_request(default_handle.port(), default_link, None).await),
+        302
+    );
+    default_handle.shutdown_and_wait().await;
+
+    // Explicit StaticCapability opt-in keeps ?cap= bootstrap and refuses browser-grant with 409.
+    let static_policy = BridgePolicy {
+        bootstrap_mode: BootstrapMode::StaticCapability,
+        ..BridgePolicy::default()
+    };
+    let (handle, _) = start_counting_bridge(static_policy).await;
+    assert!(handle.browser_authorizer().is_none());
+    let static_url = handle
+        .bootstrap_url()
+        .expect("explicit StaticCapability exposes bootstrap_url");
+    let static_target = static_url
+        .strip_prefix(&format!("http://127.0.0.1:{}", handle.port()))
+        .expect("loopback origin");
+    let static_bootstrap = raw_request(handle.port(), static_target, None).await;
+    assert_eq!(response_status(&static_bootstrap), 302);
+    assert!(
+        header_value(&static_bootstrap, "set-cookie")
+            .as_deref()
+            .is_some_and(|cookie| cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"))
+    );
     let refused = authenticated_request(&handle, "POST", BROWSER_GRANT_ROUTE).await;
     assert_eq!(response_status(&refused), 409);
     assert!(!response_body(&refused).contains(&handle.capability_cookie().unwrap()));
@@ -736,4 +799,124 @@ async fn a_stopped_bridge_refuses_authenticated_streams() {
     assert_eq!(status.active_requests, 0);
     let (_client, server) = tokio::io::duplex(1024);
     assert_eq!(connections.serve(server).await, Err(BridgeStopped));
+}
+
+#[tokio::test]
+async fn listenerless_authenticated_bridge_serves_local_routes_and_enforces_reserved_rules() {
+    let dials = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(None::<JournalBridgeStatus>));
+    let seen_for_hook = seen.clone();
+    let mut config = AuthenticatedBridgeConfig::new(
+        Arc::new(CountingOpener {
+            dials: dials.clone(),
+        }),
+        neutral_bridge_names(),
+    );
+    config.local_response = Arc::new(move |head, status| {
+        if head.path() != "/local" {
+            return None;
+        }
+        *seen_for_hook.lock().unwrap() = Some(*status);
+        Some(LocalResponse {
+            status: 200,
+            content_type: "text/plain".into(),
+            body: b"in-process".to_vec(),
+        })
+    });
+    let handle = journal_bridge::start_authenticated(config);
+    let connections = handle.authenticated_connections();
+    let reader = handle.status_reader();
+    assert!(reader.status().listener_active);
+    assert!(!reader.status().contacted);
+
+    let local = authenticated_request_via(&connections, "GET", "/local").await;
+    assert_eq!(response_status(&local), 200);
+    assert_eq!(response_body(&local), "in-process");
+    let during = seen.lock().unwrap().expect("hook observed status");
+    assert!(during.listener_active);
+    assert!(!during.contacted);
+    assert_eq!(during.active_requests, 1);
+
+    // Reserved routes on a listenerless bridge keep 405/400 precedence and return 409 for valid grants.
+    assert_eq!(
+        response_status(&authenticated_request_via(&connections, "GET", BROWSER_GRANT_ROUTE).await),
+        405
+    );
+    assert_eq!(
+        response_status(
+            &authenticated_request_via(
+                &connections,
+                "POST",
+                "/_bridge/browser-grant?path=%2F%2Fevil"
+            )
+            .await
+        ),
+        400
+    );
+    for grant in [BROWSER_GRANT_ROUTE, "/_bridge/browser-grant?path=%2Fok"] {
+        let resp = authenticated_request_via(&connections, "POST", grant).await;
+        assert_eq!(response_status(&resp), 409, "{grant}");
+        assert!(!response_body(&resp).contains("127.0.0.1"));
+    }
+    assert_eq!(
+        response_status(
+            &authenticated_request_via(&connections, "GET", "/_bridge/bootstrap?token=x").await
+        ),
+        404
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
+
+    // Dropping the cloned sender while the bridge is running does not spin or hang shutdown.
+    drop(connections);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let late = handle.authenticated_connections();
+    let final_status = handle.shutdown_and_wait().await;
+    assert!(!final_status.listener_active);
+    assert!(!final_status.contacted);
+    assert_eq!(final_status.active_requests, 0);
+    let (_client, server) = tokio::io::duplex(1024);
+    assert_eq!(late.serve(server).await, Err(BridgeStopped));
+}
+
+#[tokio::test]
+async fn listenerless_authenticated_bridge_latches_access_denied_into_status() {
+    let dials = Arc::new(AtomicUsize::new(0));
+    let handle = journal_bridge::start_authenticated(AuthenticatedBridgeConfig::new(
+        Arc::new(AccessDeniedOpener {
+            dials: dials.clone(),
+        }),
+        neutral_bridge_names(),
+    ));
+    let reader = handle.status_reader();
+    let mut subscription = reader.subscribe();
+    let connections = handle.authenticated_connections();
+
+    let first = authenticated_request_via(&connections, "GET", "/healthz").await;
+    assert_eq!(response_status(&first), 502);
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        reader.status().terminal_reason,
+        Some(journal_bridge::JournalBridgeTerminalReason::TlsAccessDenied)
+    );
+    let observed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let next = subscription.recv().await.unwrap();
+            if next.terminal_reason
+                == Some(journal_bridge::JournalBridgeTerminalReason::TlsAccessDenied)
+            {
+                break next;
+            }
+        }
+    })
+    .await
+    .expect("subscription observed latched refusal");
+    assert!(!observed.contacted);
+
+    let second = authenticated_request_via(&connections, "GET", "/healthz").await;
+    assert_eq!(response_status(&second), 502);
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+    let final_status = handle.shutdown_and_wait().await;
+    assert!(!final_status.listener_active);
+    assert_eq!(final_status.active_requests, 0);
 }

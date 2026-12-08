@@ -440,8 +440,13 @@ pub fn rewrite_set_cookie(value: &str, names: &BridgeNames) -> String {
 
 /// Rewrite an absolute redirect to a known journal host onto loopback.
 ///
-/// Relative and foreign redirects are returned unchanged.
+/// Relative, foreign, and listenerless (empty `loopback_origin`) redirects are
+/// returned unchanged.
 pub fn rewrite_redirect(location: &str, journal_hosts: &[String], loopback_origin: &str) -> String {
+    let origin = loopback_origin.trim_end_matches('/');
+    if origin.is_empty() {
+        return location.to_string();
+    }
     let Some((scheme, authority, suffix)) = split_http_url(location) else {
         return location.to_string();
     };
@@ -449,7 +454,7 @@ pub fn rewrite_redirect(location: &str, journal_hosts: &[String], loopback_origi
         .iter()
         .any(|known| authority_matches(scheme, authority, known))
     {
-        format!("{}{}", loopback_origin.trim_end_matches('/'), suffix)
+        format!("{origin}{suffix}")
     } else {
         location.to_string()
     }
@@ -1081,6 +1086,23 @@ mod tests {
             rewrite_redirect("https://default.example:443/x", &journal_hosts, loopback),
             "http://127.0.0.1:49152/x"
         );
+    }
+
+    #[test]
+    fn rewrite_redirect_leaves_location_unchanged_when_origin_is_empty_or_slashes() {
+        let journal_hosts = vec!["spl.local".to_string(), "journal.example".to_string()];
+        for origin in ["", "/", "///"] {
+            assert_eq!(
+                rewrite_redirect("http://spl.local/x", &journal_hosts, origin),
+                "http://spl.local/x",
+                "origin={origin:?}"
+            );
+            assert_eq!(
+                rewrite_redirect("https://journal.example/app?day=1", &journal_hosts, origin),
+                "https://journal.example/app?day=1",
+                "origin={origin:?}"
+            );
+        }
     }
 
     #[test]

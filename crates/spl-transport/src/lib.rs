@@ -51,9 +51,13 @@
 //! [`journal_bridge::CarrierOpener`] combines that transport with consumer
 //! authentication without exposing the carrier implementation.
 //! [`journal_bridge::BridgePolicy`] selects the loopback port, capability gate,
+//! bootstrap mode (defaulting to [`journal_bridge::BootstrapMode::OneTimeToken`]),
 //! response streaming, authorized local responses, attribution headers, request
 //! header forwarding, and request-body limit. [`journal_bridge::JournalBridgeHandle`]
-//! returns an owned coherent status snapshot. The bridge always owns exact
+//! returns an owned coherent status snapshot; consumers needing only
+//! pre-authenticated local streams with no loopback TCP listener can use
+//! [`journal_bridge::start_authenticated`] and [`journal_bridge::AuthenticatedBridgeHandle`].
+//! The bridge always owns exact
 //! loopback `Host` validation and reserved-header stripping. Bridge requests allow
 //! at most one valid `Content-Length` (absent means no body) and reject
 //! `Transfer-Encoding`; their bodies stream through bounded queues that apply

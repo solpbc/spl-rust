@@ -21,3 +21,12 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
+
+[dev-dependencies]
+aws-lc-rs = "1"
+hex = "0.4"
+hmac = "0.12"
+x509-parser = { version = "0.16", features = ["verify"] }
+url = "2"
+rustls.workspace = true
+rcgen.workspace = true

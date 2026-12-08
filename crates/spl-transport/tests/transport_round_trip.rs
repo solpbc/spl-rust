@@ -1433,8 +1433,8 @@ async fn partial_body_bridge_request(
     response
 }
 
-async fn write_bridge_request(
-    stream: &mut tokio::net::TcpStream,
+async fn write_bridge_request<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
     method: &str,
     target: &str,
     host: Option<String>,
@@ -5911,4 +5911,297 @@ async fn direct_pairing_clean_close_and_reset_before_data_stay_ordinary_failures
         "TCP reset must not read as PairWindowClosed: {reset_err:?}"
     );
     reset_server.await.unwrap();
+}
+
+/// A local stream a consumer has authenticated and handed to the bridge.
+trait AuthenticatedTestStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AuthenticatedTestStream for T {}
+
+#[derive(Debug, Clone, Copy)]
+enum AuthenticatedPath {
+    Duplex,
+    #[cfg(unix)]
+    Unix,
+}
+
+const AUTHENTICATED_PATHS: &[AuthenticatedPath] = &[
+    AuthenticatedPath::Duplex,
+    #[cfg(unix)]
+    AuthenticatedPath::Unix,
+];
+
+async fn authenticated_client(
+    handle: &journal_bridge::JournalBridgeHandle,
+    path: AuthenticatedPath,
+) -> Box<dyn AuthenticatedTestStream> {
+    let connections = handle.authenticated_connections();
+    match path {
+        AuthenticatedPath::Duplex => {
+            let (client, server) = tokio::io::duplex(256 * 1024);
+            connections.serve(server).await.unwrap();
+            Box::new(client)
+        }
+        #[cfg(unix)]
+        AuthenticatedPath::Unix => {
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            connections.serve(server).await.unwrap();
+            Box::new(client)
+        }
+    }
+}
+
+fn gate_on_one_time_policy() -> BridgePolicy {
+    BridgePolicy {
+        bootstrap_mode: journal_bridge::BootstrapMode::OneTimeToken,
+        ..BridgePolicy::default()
+    }
+}
+
+// The upload carries no Host and no capability: the consumer authenticated the
+// stream, and the same bytes over loopback TCP are refused.
+#[tokio::test]
+async fn authenticated_stream_completes_a_request_then_its_response() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(gate_on_one_time_policy()).await;
+    for &path in AUTHENTICATED_PATHS {
+        for half_close in [false, true] {
+            let mut local = authenticated_client(&handle, path).await;
+            write_bridge_request(
+                &mut local,
+                "POST",
+                "/uploaded",
+                None,
+                None,
+                &[],
+                b"complete",
+            )
+            .await;
+            if half_close {
+                local.shutdown().await.unwrap();
+            }
+            let request = server.next_request().await;
+            assert!(request.bytes.ends_with(b"complete"));
+            server.send_http(request.stream_id, "200 OK", b"stored");
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                local.read_to_end(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response_status(&response), 200, "{path:?} {half_close}");
+            assert_eq!(response_body(&response), "stored");
+        }
+    }
+    let port = handle.port();
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    write_bridge_request(&mut tcp, "POST", "/uploaded", None, None, &[], b"complete").await;
+    let mut response = Vec::new();
+    tcp.read_to_end(&mut response).await.unwrap();
+    assert_eq!(response_status(&response), 403);
+    let status = handle.shutdown_and_wait().await;
+    assert_eq!(status.active_requests, 0);
+    server.abort();
+}
+
+// Falsified by the earlier TCP-readiness wait: a client that sent its whole body
+// and half-closed while the bridge waited for credit read as closed and got 400.
+#[tokio::test]
+async fn a_whole_body_sent_before_a_half_close_completes_while_credit_is_short() {
+    let policy = BridgePolicy {
+        capability_gate: CapabilityGate::Disabled,
+        ..BridgePolicy::default()
+    };
+    let (handle, mut server) = start_bridge_with_persistent_server_policy(policy).await;
+    let port = handle.port();
+    let declared = INITIAL_WINDOW + 1024;
+    let mut last_stream = 0;
+    for authenticated in [false, true] {
+        let mut local: Box<dyn AuthenticatedTestStream> = if authenticated {
+            authenticated_client(&handle, AuthenticatedPath::Duplex).await
+        } else {
+            Box::new(
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let head = format!(
+            "POST /credit HTTP/1.1\r\nHost: {}\r\nContent-Length: {declared}\r\n\r\n",
+            loopback_host(port)
+        );
+        let writer = tokio::spawn(async move {
+            local.write_all(head.as_bytes()).await.unwrap();
+            local.write_all(&vec![b'W'; declared]).await.unwrap();
+            local.shutdown().await.unwrap();
+            local
+        });
+        // Frames of the previous iteration's stream may still be queued.
+        let stream_id = loop {
+            let frame = server.next_frame().await;
+            if frame.flags & FLAG_DATA != 0 && frame.stream_id > last_stream {
+                break frame.stream_id;
+            }
+        };
+        last_stream = stream_id;
+        server.await_cumulative(stream_id, INITIAL_WINDOW).await;
+        let mut local = tokio::time::timeout(std::time::Duration::from_secs(3), writer)
+            .await
+            .expect("the whole body and the half-close are sent while credit is short")
+            .unwrap();
+        // Let the bridge observe the half-close while it still has no credit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.send_window(stream_id, 64 * 1024);
+        let request = server.next_request().await;
+        assert_eq!(request.stream_id, stream_id);
+        server.send_http(request.stream_id, "200 OK", b"credited");
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            local.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response_status(&response),
+            200,
+            "authenticated={authenticated}"
+        );
+        assert_eq!(response_body(&response), "credited");
+    }
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn authenticated_disconnect_stops_an_inflight_upload() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(gate_on_one_time_policy()).await;
+    let declared = INITIAL_WINDOW * 2;
+    for &path in AUTHENTICATED_PATHS {
+        let mut local = authenticated_client(&handle, path).await;
+        local
+            .write_all(
+                format!("POST /cancel HTTP/1.1\r\nContent-Length: {declared}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        local.write_all(&vec![b'C'; 64 * 1024]).await.unwrap();
+        local.flush().await.unwrap();
+        let first = server.next_frame().await;
+        let stream_id = first.stream_id;
+        drop(local);
+        let stopped_at = loop {
+            let event = server.next_frame().await;
+            if event.stream_id == stream_id && event.flags & FLAG_RESET != 0 {
+                break event.cumulative_data;
+            }
+        };
+        assert!(stopped_at < declared, "{path:?}");
+    }
+    let status = handle.shutdown_and_wait().await;
+    assert_eq!(status.active_requests, 0);
+    server.abort();
+}
+
+// A serial implementation never opens the second stream while the first waits
+// for its response, so `next_request` times out.
+#[tokio::test]
+async fn sixteen_authenticated_requests_are_in_flight_at_once_on_one_carrier() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(gate_on_one_time_policy()).await;
+    let mut clients = Vec::new();
+    for index in 0..16 {
+        let path = AUTHENTICATED_PATHS[index % AUTHENTICATED_PATHS.len()];
+        let mut local = authenticated_client(&handle, path).await;
+        let target = format!("/held/{index}");
+        clients.push(tokio::spawn(async move {
+            write_bridge_request(&mut local, "GET", &target, None, None, &[], b"").await;
+            let mut response = Vec::new();
+            local.read_to_end(&mut response).await.unwrap();
+            response
+        }));
+    }
+    let mut requests = Vec::new();
+    for _ in 0..16 {
+        requests.push(server.next_request().await);
+    }
+    assert_eq!(handle.status().active_requests, 16);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.carrier_index == requests[0].carrier_index)
+    );
+    for request in &requests {
+        server.send_http(request.stream_id, "200 OK", b"released");
+    }
+    for client in clients {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(3), client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response_status(&response), 200);
+        assert_eq!(response_body(&response), "released");
+    }
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+// Stated non-parity: a local stream's dead client reads as EOF, not a reset, so an
+// idle streaming response is cancelled at the next upstream write instead of at once.
+#[tokio::test]
+async fn an_idle_authenticated_stream_is_cancelled_at_the_next_write_after_its_client_leaves() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(gate_on_one_time_policy()).await;
+    for &path in AUTHENTICATED_PATHS {
+        let mut local = authenticated_client(&handle, path).await;
+        write_bridge_request(&mut local, "GET", "/sse/events", None, None, &[], b"").await;
+        let request = server.next_request().await;
+        server.send_sse_head(request.stream_id);
+        let mut status = [0; 12];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            local.read_exact(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        drop(local);
+        let stream_id = request.stream_id;
+        let early = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            loop {
+                let frame = server.next_frame().await;
+                if frame.stream_id == stream_id && frame.flags & FLAG_RESET != 0 {
+                    break frame.reset_code;
+                }
+            }
+        })
+        .await;
+        // A duplex end reads as EOF: nothing is cancelled while the stream is idle.
+        // A Unix socket closed with unread bytes reports a reset, which cancels at once.
+        if matches!(path, AuthenticatedPath::Duplex) {
+            assert!(early.is_err(), "{path:?}");
+        }
+        let reset_code = if let Ok(code) = early {
+            code
+        } else {
+            server.send_body(stream_id, b"data: 1\n\n");
+            loop {
+                let frame = server.next_frame().await;
+                if frame.stream_id == stream_id && frame.flags & FLAG_RESET != 0 {
+                    break frame.reset_code;
+                }
+            }
+        };
+        assert_eq!(reset_code, Some(RESET_CANCEL), "{path:?}");
+    }
+    let status = handle.shutdown_and_wait().await;
+    assert_eq!(status.active_requests, 0);
+    server.abort();
 }

@@ -19,7 +19,8 @@ use spl_core::bridge::BridgeNames;
 use spl_transport::TransportError;
 use spl_transport::client::DialedCarrier;
 use spl_transport::journal_bridge::{
-    self, BridgePolicy, CarrierOpener, JournalBridgeConfig, JournalBridgeStatus, LocalResponse,
+    self, BROWSER_GRANT_ROUTE, BridgePolicy, BridgeStopped, CapabilityGate, CarrierOpener,
+    JournalBridgeConfig, JournalBridgeHandle, JournalBridgeStatus, LocalResponse,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -538,4 +539,201 @@ async fn browser_link_destinations_are_bound_to_the_token_not_the_request() {
         );
     }
     handle.shutdown_and_wait().await;
+}
+
+async fn start_counting_bridge(policy: BridgePolicy) -> (JournalBridgeHandle, Arc<AtomicUsize>) {
+    let dials = Arc::new(AtomicUsize::new(0));
+    let handle = journal_bridge::start(JournalBridgeConfig {
+        opener: Arc::new(CountingOpener {
+            dials: dials.clone(),
+        }),
+        bridge_names: neutral_bridge_names(),
+        endpoint_hosts: vec![],
+        policy: BridgePolicy {
+            local_response: Arc::new(|head, _| {
+                (head.path() == "/local").then(|| LocalResponse {
+                    status: 200,
+                    content_type: "text/plain".into(),
+                    body: b"journal".to_vec(),
+                })
+            }),
+            ..policy
+        },
+    })
+    .await
+    .unwrap();
+    (handle, dials)
+}
+
+/// One request over a consumer-authenticated stream: no Host and no cookie.
+async fn authenticated_request(
+    handle: &JournalBridgeHandle,
+    method: &str,
+    target: &str,
+) -> Vec<u8> {
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    handle
+        .authenticated_connections()
+        .serve(server)
+        .await
+        .expect("bridge accepts the stream");
+    client
+        .write_all(format!("{method} {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+        .await
+        .expect("authenticated response")
+        .unwrap();
+    response
+}
+
+fn response_body(response: &[u8]) -> String {
+    let text = String::from_utf8_lossy(response);
+    text.split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap()
+}
+
+fn header_value(response: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(response);
+    let head = text.split_once("\r\n\r\n")?.0.to_string();
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+    })
+}
+
+fn one_time_policy() -> BridgePolicy {
+    BridgePolicy {
+        bootstrap_mode: journal_bridge::BootstrapMode::OneTimeToken,
+        ..BridgePolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn an_authenticated_grant_is_a_single_use_link_to_its_destination() {
+    let (handle, dials) = start_counting_bridge(one_time_policy()).await;
+    let port = handle.port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let grant = format!("{BROWSER_GRANT_ROUTE}?path=%2Fapp%3Fx%3D1%26y%3D2");
+    let response = authenticated_request(&handle, "POST", &grant).await;
+    assert_eq!(response_status(&response), 200);
+    assert_eq!(
+        header_value(&response, "cache-control").as_deref(),
+        Some("no-store")
+    );
+    let url = response_body(&response);
+    let link = url
+        .strip_prefix(&origin)
+        .expect("link names this bridge's loopback origin");
+    assert!(link.starts_with("/_bridge/bootstrap?token="));
+    let cookie = handle.capability_cookie().unwrap();
+    let cap = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string();
+    assert!(
+        !url.contains(&cap),
+        "a grant never carries the reusable capability"
+    );
+    assert!(!url.contains("app"), "the destination stays in memory");
+
+    let redeemed = raw_request(port, link, None).await;
+    assert_eq!(response_status(&redeemed), 302);
+    assert_eq!(
+        header_value(&redeemed, "location").as_deref(),
+        Some("/app?x=1&y=2")
+    );
+    assert_eq!(response_status(&raw_request(port, link, None).await), 403);
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
+    handle.shutdown_and_wait().await;
+}
+
+// Loopback callers never mint: with or without the cookie, the route is a local 404
+// that never reaches the journal.
+#[tokio::test]
+async fn loopback_callers_get_no_browser_grant_and_authenticated_callers_get_no_bootstrap() {
+    let (handle, dials) = start_counting_bridge(one_time_policy()).await;
+    let port = handle.port();
+    let cookie = handle.capability_cookie().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_string();
+    for presented in [None, Some(cookie.as_str())] {
+        let response = raw_method_request(port, "POST", BROWSER_GRANT_ROUTE, presented).await;
+        assert_eq!(response_status(&response), 404);
+    }
+    let bootstrap = authenticated_request(&handle, "GET", "/_bridge/bootstrap?token=x").await;
+    assert_eq!(response_status(&bootstrap), 404);
+    assert_eq!(
+        response_status(&authenticated_request(&handle, "GET", BROWSER_GRANT_ROUTE).await),
+        405
+    );
+    for bad in [
+        "path=%2F%2Fevil",
+        "path=%zz",
+        "path=a",
+        "path=%2Fa&path=%2Fb",
+        "other=1",
+    ] {
+        let target = format!("{BROWSER_GRANT_ROUTE}?{bad}");
+        let response = authenticated_request(&handle, "POST", &target).await;
+        assert_eq!(response_status(&response), 400, "{bad}");
+    }
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn a_grant_on_an_open_bridge_is_the_plain_url_and_a_static_bridge_refuses() {
+    let open = BridgePolicy {
+        capability_gate: CapabilityGate::Disabled,
+        ..BridgePolicy::default()
+    };
+    let (handle, _) = start_counting_bridge(open).await;
+    let origin = format!("http://127.0.0.1:{}", handle.port());
+    let plain = authenticated_request(&handle, "POST", BROWSER_GRANT_ROUTE).await;
+    assert_eq!(response_status(&plain), 200);
+    assert_eq!(response_body(&plain), format!("{origin}/"));
+    let target = format!("{BROWSER_GRANT_ROUTE}?path=%2Fx%3Fy%3D1");
+    let with_path = authenticated_request(&handle, "POST", &target).await;
+    assert_eq!(response_body(&with_path), format!("{origin}/x?y=1"));
+    handle.shutdown_and_wait().await;
+
+    let (handle, _) = start_counting_bridge(BridgePolicy::default()).await;
+    let refused = authenticated_request(&handle, "POST", BROWSER_GRANT_ROUTE).await;
+    assert_eq!(response_status(&refused), 409);
+    assert!(!response_body(&refused).contains(&handle.capability_cookie().unwrap()));
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn authenticated_streams_skip_loopback_admission_and_leave_contacted_alone() {
+    let (handle, _) = start_counting_bridge(one_time_policy()).await;
+    let response = authenticated_request(&handle, "GET", "/local").await;
+    assert_eq!(response_status(&response), 200);
+    assert_eq!(response_body(&response), "journal");
+    assert!(
+        !handle.contacted(),
+        "contacted reports loopback TCP use only"
+    );
+    let refused = raw_request(handle.port(), "/local", None).await;
+    assert_eq!(response_status(&refused), 403);
+    assert!(handle.contacted());
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn a_stopped_bridge_refuses_authenticated_streams() {
+    let (handle, _) = start_counting_bridge(one_time_policy()).await;
+    let connections = handle.authenticated_connections();
+    let status = handle.shutdown_and_wait().await;
+    assert_eq!(status.active_requests, 0);
+    let (_client, server) = tokio::io::duplex(1024);
+    assert_eq!(connections.serve(server).await, Err(BridgeStopped));
 }

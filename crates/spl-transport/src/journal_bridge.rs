@@ -11,6 +11,17 @@
 //! forwarded. Disabling the capability gate leaves only the `Host` check, and
 //! bridge-reserved header stripping applies either way.
 //!
+//! A consumer that has already authenticated a local peer by other means, such
+//! as a same-account Unix socket or named pipe, hands each accepted stream to
+//! [`AuthenticatedConnections::serve`]. Those streams share the TCP path's
+//! framing, carrier and cancellation, skip the capability and `Host` checks, and
+//! never count as browser contact. Only they may `POST` to
+//! [`BROWSER_GRANT_ROUTE`] to mint a link a browser can open: a single-use
+//! bootstrap URL under a one-time policy, or the plain URL when the gate is off.
+//! Loopback TCP callers get no grants, and authenticated streams get no
+//! bootstrap. One known difference from TCP: once an authenticated client has
+//! closed its write side, its disconnect is noticed at the next response write.
+//!
 //! Requests use known-length framing: at most one valid `Content-Length` (absent
 //! means no body) and no `Transfer-Encoding`. Request bodies are streamed through
 //! a fixed-size stage; carrier credit and bounded queues propagate backpressure to
@@ -34,6 +45,7 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use spl_core::bridge::{
@@ -41,10 +53,10 @@ use spl_core::bridge::{
     RequestHead,
 };
 use spl_core::mux::{StreamEnd, StreamItem};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::client::DialedCarrier;
@@ -53,6 +65,166 @@ use crate::journal_bridge_carrier::{BodyTx, MuxCarrier, OpenedStream};
 use crate::{TransportError, transport_error_code};
 
 const READ_BUF_BYTES: usize = 4096;
+
+/// Route an authenticated local stream uses to ask for a browser link.
+/// Loopback TCP callers get a local `404` here, never a link.
+pub const BROWSER_GRANT_ROUTE: &str = "/_bridge/browser-grant";
+
+/// Authenticated local streams waiting for the accept loop.
+const AUTHENTICATED_QUEUE: usize = 64;
+
+/// A byte stream the bridge serves: loopback TCP, or a local stream the
+/// consumer has already authenticated as its own OS account.
+trait LocalIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type Read: AsyncRead + Unpin + Send;
+    type Write: AsyncWrite + Unpin + Send;
+
+    fn split_io(self) -> (Self::Read, Self::Write);
+}
+
+impl LocalIo for TcpStream {
+    type Read = OwnedReadHalf;
+    type Write = OwnedWriteHalf;
+
+    /// Tokio's owned TCP write half sends FIN when dropped, so a cancelled
+    /// request reaches its client as a close before any reset.
+    fn split_io(self) -> (Self::Read, Self::Write) {
+        self.into_split()
+    }
+}
+
+/// A consumer-authenticated stream, boxed for the accept loop's queue.
+trait AuthenticatedStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AuthenticatedStream for T {}
+
+impl LocalIo for Box<dyn AuthenticatedStream> {
+    type Read = ReadHalf<Self>;
+    type Write = WriteHalf<Self>;
+
+    fn split_io(self) -> (Self::Read, Self::Write) {
+        tokio::io::split(self)
+    }
+}
+
+/// How a connection reached the bridge, which decides its admission check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Loopback TCP: capability (or `Host` when the gate is off) and bootstrap.
+    Loopback,
+    /// A stream the consumer authenticated as its own OS account.
+    Authenticated,
+}
+
+/// Cloneable handle that hands authenticated local streams to a running bridge.
+///
+/// The bridge does not authenticate these streams. Pass only a stream whose
+/// peer the consumer has verified as its own OS account, for example a Unix
+/// socket peer credential or a Windows pipe client SID. Such a stream skips
+/// the capability and loopback `Host` checks, keeps every framing limit and
+/// reserved-header rule, and may ask [`BROWSER_GRANT_ROUTE`] for a browser link.
+#[derive(Clone)]
+pub struct AuthenticatedConnections {
+    sender: mpsc::Sender<Box<dyn AuthenticatedStream>>,
+}
+
+/// The bridge stopped before it accepted the stream; the stream was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeStopped;
+
+impl std::fmt::Display for BridgeStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("journal bridge stopped")
+    }
+}
+
+impl std::error::Error for BridgeStopped {}
+
+impl AuthenticatedConnections {
+    /// Queue an authenticated stream for the bridge's existing HTTP path.
+    ///
+    /// Resolves once the stream is queued, not when its request completes.
+    /// While the queue is full this waits, so a consumer accept loop slows to
+    /// the bridge's pace instead of buffering without bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeStopped`] once the bridge has shut down.
+    pub async fn serve<S>(&self, stream: S) -> Result<(), BridgeStopped>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.sender
+            .send(Box::new(stream))
+            .await
+            .map_err(|_| BridgeStopped)
+    }
+}
+
+/// What a client's read side showed while the bridge waited on something else.
+enum ClientRead {
+    /// The client sent a byte; it is held for the next read.
+    Data,
+    /// The client finished sending (FIN, or EOF on a local stream).
+    Eof,
+    /// The read failed, for example a TCP reset.
+    Failed,
+}
+
+/// The client half of a local connection with at most one byte read ahead.
+///
+/// Reading one byte ahead replaces TCP-only readiness and `peek`, so every
+/// transport gets the same close and reset observations.
+struct LocalReader<R> {
+    inner: R,
+    held: Option<u8>,
+}
+
+impl<R: AsyncRead + Unpin> LocalReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, held: None }
+    }
+
+    /// Wait until the client sends a byte or stops sending. Cancel-safe: a
+    /// byte is either still unread or held when this future is dropped.
+    async fn observe(&mut self) -> ClientRead {
+        if self.held.is_some() {
+            return ClientRead::Data;
+        }
+        let mut byte = [0u8; 1];
+        loop {
+            match self.inner.read(&mut byte).await {
+                Ok(0) => return ClientRead::Eof,
+                Ok(_) => {
+                    self.held = Some(byte[0]);
+                    return ClientRead::Data;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return ClientRead::Failed,
+            }
+        }
+    }
+
+    /// Read client bytes, the held byte first. Bytes already buffered behind a
+    /// held byte come back in the same call, so a lookahead never shrinks the
+    /// stream into one-byte chunks.
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Some(byte) = self.held.take() else {
+            return self.inner.read(buf).await;
+        };
+        buf[0] = byte;
+        let mut rest = ReadBuf::new(&mut buf[1..]);
+        let mut context = Context::from_waker(Waker::noop());
+        // A pending or failed extra read is left for the next call to report.
+        if let Poll::Ready(Ok(())) = Pin::new(&mut self.inner).poll_read(&mut context, &mut rest) {
+            return Ok(1 + rest.filled().len());
+        }
+        Ok(1)
+    }
+}
 
 /// Whether local requests must present a bridge capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,12 +278,7 @@ impl BrowserAuthorizer {
     /// # Errors
     /// Returns an error for an unsafe destination or failed secure random generation.
     pub fn issue_url_for_path(&self, path: &str) -> Result<String, BrowserAuthorizationError> {
-        if !path.starts_with('/')
-            || path.starts_with("//")
-            || !path
-                .bytes()
-                .all(|byte| (b'!'..=b'~').contains(&byte) && byte != b'\\')
-        {
+        if !safe_destination(path) {
             return Err(BrowserAuthorizationError::InvalidPath);
         }
         self.issue_validated_url(path)
@@ -140,6 +307,15 @@ impl BrowserAuthorizer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .consume(token, self.started.elapsed().as_millis())
     }
+}
+
+/// Whether `path` is an origin-relative destination a browser link may open.
+fn safe_destination(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && path
+            .bytes()
+            .all(|byte| (b'!'..=b'~').contains(&byte) && byte != b'\\')
 }
 
 /// Complete response returned locally without opening an upstream stream.
@@ -350,9 +526,12 @@ struct ActiveRequestGuard {
 }
 
 impl ActiveRequestGuard {
-    fn new(status: SharedStatus) -> Self {
+    /// `loopback` marks the bridge contacted: that flag reports loopback TCP use.
+    fn new(status: SharedStatus, loopback: bool) -> Self {
         let mut record = lock_status(&status);
-        record.snapshot.contacted = true;
+        if loopback {
+            record.snapshot.contacted = true;
+        }
         record.snapshot.active_requests = record.snapshot.active_requests.saturating_add(1);
         drop(record);
         Self { status }
@@ -457,6 +636,7 @@ pub struct JournalBridgeHandle {
     capability: CapabilityState,
     capability_cookie_name: String,
     browser_authorizer: Option<BrowserAuthorizer>,
+    authenticated: AuthenticatedConnections,
     status: SharedStatus,
     shutdown: oneshot::Sender<()>,
     join: JoinHandle<JournalBridgeStatus>,
@@ -548,6 +728,11 @@ impl JournalBridgeHandle {
                 self.port, BOOTSTRAP_ROUTE
             )
         })
+    }
+
+    /// Return the handle that serves consumer-authenticated local streams.
+    pub fn authenticated_connections(&self) -> AuthenticatedConnections {
+        self.authenticated.clone()
     }
 
     /// Return the issuer when this bridge opted into one-time browser links.
@@ -715,10 +900,14 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
     });
     let (shutdown, shutdown_rx) = oneshot::channel();
     let (connection_shutdown, connection_shutdown_rx) = watch::channel(false);
+    let (authenticated_tx, authenticated_rx) = mpsc::channel(AUTHENTICATED_QUEUE);
 
     let listener_guard = ListenerActiveGuard::new(status.clone());
     let join = tokio::spawn(accept_loop(
-        listener,
+        Listeners {
+            tcp: listener,
+            authenticated: authenticated_rx,
+        },
         shutdown_rx,
         connection_shutdown,
         connection_shutdown_rx,
@@ -731,6 +920,9 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
         capability,
         capability_cookie_name,
         browser_authorizer,
+        authenticated: AuthenticatedConnections {
+            sender: authenticated_tx,
+        },
         status,
         shutdown,
         join,
@@ -760,14 +952,24 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Every source of connections the accept loop serves.
+struct Listeners {
+    tcp: TcpListener,
+    authenticated: mpsc::Receiver<Box<dyn AuthenticatedStream>>,
+}
+
 async fn accept_loop(
-    listener: TcpListener,
+    listeners: Listeners,
     mut shutdown: oneshot::Receiver<()>,
     connection_shutdown: watch::Sender<bool>,
     connection_shutdown_rx: watch::Receiver<bool>,
     runtime: Arc<BridgeRuntime>,
     listener_guard: ListenerActiveGuard,
 ) -> JournalBridgeStatus {
+    let Listeners {
+        tcp: listener,
+        mut authenticated,
+    } = listeners;
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -779,9 +981,20 @@ async fn accept_loop(
                 let Ok((stream, _)) = accepted else {
                     continue;
                 };
-                let request_guard = ActiveRequestGuard::new(runtime.status.clone());
+                let request_guard = ActiveRequestGuard::new(runtime.status.clone(), true);
                 requests.spawn(handle_conn(
                     stream,
+                    Admission::Loopback,
+                    runtime.clone(),
+                    request_guard,
+                    connection_shutdown_rx.clone(),
+                ));
+            }
+            Some(stream) = authenticated.recv() => {
+                let request_guard = ActiveRequestGuard::new(runtime.status.clone(), false);
+                requests.spawn(handle_conn(
+                    stream,
+                    Admission::Authenticated,
                     runtime.clone(),
                     request_guard,
                     connection_shutdown_rx.clone(),
@@ -790,6 +1003,8 @@ async fn accept_loop(
         }
     }
     drop(listener);
+    // Streams still queued were never accepted; dropping them closes them.
+    drop(authenticated);
     let _ = connection_shutdown.send(true);
     runtime.carrier.shutdown().await;
     while requests.join_next().await.is_some() {}
@@ -806,8 +1021,9 @@ async fn accept_loop(
     snapshot
 }
 
-async fn handle_conn(
-    mut stream: TcpStream,
+async fn handle_conn<S: LocalIo>(
+    mut stream: S,
+    admission: Admission,
     runtime: Arc<BridgeRuntime>,
     _request_guard: ActiveRequestGuard,
     mut shutdown: watch::Receiver<bool>,
@@ -826,7 +1042,24 @@ async fn handle_conn(
     let declared_body_len = validated.declared_body_len;
     let request_head = validated.head;
     let body_prefix = validated.body_prefix;
-    let bootstrap_capability = runtime.capability.bootstrap_capability(request_head.path());
+
+    // Bridge-owned routes are answered here and never forwarded upstream.
+    if answer_reserved_route(
+        &mut stream,
+        admission,
+        &request_head,
+        &runtime,
+        &mut shutdown,
+    )
+    .await
+    {
+        return;
+    }
+
+    let bootstrap_capability = match admission {
+        Admission::Loopback => runtime.capability.bootstrap_capability(request_head.path()),
+        Admission::Authenticated => None,
+    };
 
     if let Some(capability) = bootstrap_capability {
         log_local_request(&request_head, "bootstrap");
@@ -845,20 +1078,7 @@ async fn handle_conn(
         return;
     }
 
-    let authorization = match &runtime.capability {
-        CapabilityState::Enabled(capability) => bridge::authorize(
-            &request_head,
-            capability.as_bytes(),
-            runtime.port,
-            &runtime.bridge_names,
-        ),
-        CapabilityState::Disabled => {
-            // A gate-off host failure deliberately retains the
-            // local_capability_reject category below for diagnostic stability.
-            bridge::check_loopback_host(&request_head, runtime.port)
-        }
-    };
-    if let Err(reason) = authorization {
+    if let Err(reason) = admit(admission, &request_head, &runtime) {
         log_capability_reject(reason);
         let _ = until_shutdown(
             &mut shutdown,
@@ -964,8 +1184,135 @@ fn valid_attribution_header(name: &str, value: &str) -> bool {
         && !value.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
 }
 
-async fn handle_bootstrap(
-    stream: &mut TcpStream,
+/// The admission check for a non-bootstrap request.
+fn admit(
+    admission: Admission,
+    request_head: &RequestHead,
+    runtime: &BridgeRuntime,
+) -> Result<(), RejectReason> {
+    match (admission, &runtime.capability) {
+        // The consumer authenticated this stream's OS peer before handing it over.
+        (Admission::Authenticated, _) => Ok(()),
+        (Admission::Loopback, CapabilityState::Enabled(capability)) => bridge::authorize(
+            request_head,
+            capability.as_bytes(),
+            runtime.port,
+            &runtime.bridge_names,
+        ),
+        (Admission::Loopback, CapabilityState::Disabled) => {
+            // A gate-off host failure deliberately retains the
+            // local_capability_reject category below for diagnostic stability.
+            bridge::check_loopback_host(request_head, runtime.port)
+        }
+    }
+}
+
+/// Answer a bridge-owned route locally. Returns whether the request was one.
+async fn answer_reserved_route<S: LocalIo>(
+    stream: &mut S,
+    admission: Admission,
+    request_head: &RequestHead,
+    runtime: &BridgeRuntime,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let grant = match (admission, request_head.path()) {
+        (Admission::Authenticated, BROWSER_GRANT_ROUTE) => true,
+        (Admission::Authenticated, BOOTSTRAP_ROUTE)
+        | (Admission::Loopback, BROWSER_GRANT_ROUTE) => false,
+        _ => return false,
+    };
+    log_local_request(request_head, "reserved");
+    let answer = async {
+        if grant {
+            handle_browser_grant(stream, request_head, runtime).await;
+        } else {
+            write_local(stream, 404, b"not found", "text/plain").await;
+        }
+    };
+    let _ = until_shutdown(shutdown, answer).await;
+    true
+}
+
+/// Answer [`BROWSER_GRANT_ROUTE`] on an authenticated stream: a fresh
+/// single-use link when the gate is on, the plain loopback URL when it is off,
+/// and never a reusable capability.
+async fn handle_browser_grant<S: LocalIo>(
+    stream: &mut S,
+    request_head: &RequestHead,
+    runtime: &BridgeRuntime,
+) {
+    if request_head.method != "POST" {
+        write_local(stream, 405, b"method not allowed", "text/plain").await;
+        return;
+    }
+    let Some(destination) = grant_destination(request_head.query()) else {
+        write_local(stream, 400, b"bad request", "text/plain").await;
+        return;
+    };
+    let url = match (&runtime.capability, runtime.browser_authorizer.as_ref()) {
+        (CapabilityState::Disabled, _) => format!("{}{destination}", runtime.loopback_origin),
+        (CapabilityState::Enabled(_), Some(authorizer)) => {
+            let Ok(url) = authorizer.issue_validated_url(&destination) else {
+                write_local(stream, 500, b"internal error", "text/plain").await;
+                return;
+            };
+            url
+        }
+        (CapabilityState::Enabled(_), None) => {
+            write_local(stream, 409, b"no single-use browser links", "text/plain").await;
+            return;
+        }
+    };
+    let headers = [
+        ("content-type".to_owned(), "text/plain".to_owned()),
+        ("cache-control".to_owned(), "no-store".to_owned()),
+    ];
+    let body = url.as_bytes();
+    let _ = write_upstream_response(stream, 200, &headers, body, Some(body.len() as u64)).await;
+}
+
+/// The destination a grant request names: `/` when absent, otherwise the one
+/// percent-encoded `path` parameter, decoded once and validated.
+fn grant_destination(query: Option<&str>) -> Option<String> {
+    let mut destination = None;
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+    {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name != "path" || destination.is_some() {
+            return None;
+        }
+        destination = Some(percent_decode(value)?);
+    }
+    let destination = destination.unwrap_or_else(|| "/".to_owned());
+    safe_destination(&destination).then_some(destination)
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let text = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(text, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+async fn handle_bootstrap<S: LocalIo>(
+    stream: &mut S,
     request_head: &RequestHead,
     capability: &str,
     port: u16,
@@ -1053,7 +1400,10 @@ impl LocalBodyUpload {
         self.sender.take();
     }
 
-    async fn advance(&mut self, read: &mut OwnedReadHalf) -> Result<BodyAdvance, BodyAdvanceError> {
+    async fn advance<R: AsyncRead + Unpin>(
+        &mut self,
+        read: &mut LocalReader<R>,
+    ) -> Result<BodyAdvance, BodyAdvanceError> {
         let remaining = self.declared_body_len - self.read_bytes;
         if remaining == 0 {
             self.stop();
@@ -1109,28 +1459,28 @@ impl LocalBodyUpload {
     }
 }
 
-async fn reserve_or_closed(
+/// Wait for upload credit, unless the client stops sending first. Body bytes
+/// already sent are read ahead of an end of stream, so a client that sent its
+/// whole body and then half-closed still completes.
+async fn reserve_or_closed<R: AsyncRead + Unpin>(
     sender: &BodyTx,
-    read: &OwnedReadHalf,
+    read: &mut LocalReader<R>,
     bytes: usize,
 ) -> Result<Option<crate::journal_bridge_carrier::BodyReservation>, BodyAdvanceError> {
     let reservation = sender.reserve(bytes);
     tokio::pin!(reservation);
-    tokio::select! {
-        result = &mut reservation => result
-            .map(Some)
-            .map_err(BodyAdvanceError::Pipe),
-        result = read.ready(Interest::READABLE) => {
-            let ready = result.map_err(|_| BodyAdvanceError::Io)?;
-            if ready.is_read_closed() {
-                Ok(None)
-            } else {
-                reservation
-                    .await
-                    .map(Some)
-                    .map_err(BodyAdvanceError::Pipe)
-            }
+    let observed = tokio::select! {
+        // Credit first: a lookahead byte is read only while credit is unavailable.
+        biased;
+        result = &mut reservation => {
+            return result.map(Some).map_err(BodyAdvanceError::Pipe);
         }
+        observed = read.observe() => observed,
+    };
+    match observed {
+        ClientRead::Data => reservation.await.map(Some).map_err(BodyAdvanceError::Pipe),
+        ClientRead::Eof => Ok(None),
+        ClientRead::Failed => Err(BodyAdvanceError::Io),
     }
 }
 
@@ -1158,8 +1508,8 @@ enum ResponseControl {
     Handled,
 }
 
-struct ResponseForwarder<'a> {
-    write: OwnedWriteHalf,
+struct ResponseForwarder<'a, W> {
+    write: W,
     runtime: &'a BridgeRuntime,
     request_head: &'a RequestHead,
     mode: ResponseMode,
@@ -1179,9 +1529,9 @@ struct ResponseForwarder<'a> {
     deferred_head: Option<(u16, Vec<(String, String)>)>,
 }
 
-impl<'a> ResponseForwarder<'a> {
+impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
     fn new(
-        write: OwnedWriteHalf,
+        write: W,
         runtime: &'a BridgeRuntime,
         request_head: &'a RequestHead,
         mode: ResponseMode,
@@ -1472,8 +1822,8 @@ struct UpstreamRequest<'a> {
     response_mode: ResponseMode,
 }
 
-async fn forward_upstream(
-    stream: TcpStream,
+async fn forward_upstream<S: LocalIo>(
+    stream: S,
     runtime: &BridgeRuntime,
     request: UpstreamRequest<'_>,
     shutdown: &mut watch::Receiver<bool>,
@@ -1505,11 +1855,11 @@ async fn forward_upstream(
             return;
         }
     };
-    let (mut read, write) = stream.into_split();
+    let (read, write) = stream.split_io();
+    let mut read = LocalReader::new(read);
     let mut upload = LocalBodyUpload::new(body, request.body_prefix, request.declared_body_len);
     let mut forwarder = ResponseForwarder::new(write, runtime, request.head, request.response_mode);
     let mut watch_client = true;
-    let mut probe = [0u8; 1];
     let completed = loop {
         let input = if upload.is_active() {
             tokio::select! {
@@ -1523,15 +1873,16 @@ async fn forward_upstream(
                 biased;
                 _ = shutdown.changed() => DriverInput::Cancel,
                 item = rx.recv() => DriverInput::Upstream(item),
-                result = read.peek(&mut probe), if watch_client => match result {
+                observed = read.observe(), if watch_client => match observed {
                     // FIN can be SHUT_WR. Pipelined bytes belong to no request we serve.
-                    // Leave either alone and disarm the persistent read readiness.
-                    Ok(_) => {
+                    // Leave either alone and stop watching the client.
+                    ClientRead::Data | ClientRead::Eof => {
                         watch_client = false;
                         continue;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => DriverInput::Cancel,
+                    // A TCP reset. On a local stream a dead client usually reads as
+                    // EOF instead, and the next failed write ends the response.
+                    ClientRead::Failed => DriverInput::Cancel,
                 },
             }
         };
@@ -1581,8 +1932,8 @@ async fn forward_upstream(
     }
 }
 
-async fn write_early_failure(
-    write: &mut OwnedWriteHalf,
+async fn write_early_failure<W: AsyncWrite + Unpin>(
+    write: &mut W,
     runtime: &BridgeRuntime,
     request_head: &RequestHead,
     head: &spl_core::mux::HttpHead,
@@ -1634,8 +1985,8 @@ struct ValidatedLocalRequestHead {
     body_prefix: Vec<u8>,
 }
 
-async fn read_validated_request_head(
-    stream: &mut TcpStream,
+async fn read_validated_request_head<S: LocalIo>(
+    stream: &mut S,
     max_request_body_bytes: usize,
 ) -> Option<ValidatedLocalRequestHead> {
     let (head_bytes, body_prefix) = match read_request_head(stream).await {
@@ -1670,7 +2021,9 @@ async fn read_validated_request_head(
     })
 }
 
-async fn read_request_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), RequestReadError> {
+async fn read_request_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(Vec<u8>, Vec<u8>), RequestReadError> {
     let mut received = Vec::new();
     let mut buf = [0u8; READ_BUF_BYTES];
     loop {

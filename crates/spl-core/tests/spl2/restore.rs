@@ -76,3 +76,57 @@ fn later_revocations_win_without_retiring_healthy_successors() {
         Disposition::ListForOwner
     );
 }
+
+/// Abstract the home transaction at its durable commit boundary. A discarded
+/// transaction simulates loss before commit, while a lost response leaves the
+/// committed generation available on a fresh connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Generation {
+    PredecessorWithPendingSuccessor,
+    Successor,
+    Revoked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MoveState {
+    active: Generation,
+    notices: usize,
+}
+
+impl MoveState {
+    fn promote(&mut self) -> bool {
+        if self.active == Generation::PredecessorWithPendingSuccessor {
+            self.active = Generation::Successor;
+            self.notices += 1;
+        }
+        self.active == Generation::Successor
+    }
+}
+
+#[test]
+fn replacement_is_atomic_across_loss_and_parallel_proofs() {
+    let old = MoveState {
+        active: Generation::PredecessorWithPendingSuccessor,
+        notices: 0,
+    };
+    let mut interrupted = old.clone();
+    assert!(interrupted.promote());
+    assert_eq!(old.active, Generation::PredecessorWithPendingSuccessor);
+    assert_eq!(old.notices, 0);
+
+    let durable = std::sync::Mutex::new(old.clone());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| durable.lock().unwrap().promote());
+        let retry = scope.spawn(|| durable.lock().unwrap().promote());
+        assert!(first.join().unwrap() && retry.join().unwrap());
+    });
+    let final_state = durable.into_inner().unwrap();
+    assert_eq!(final_state, interrupted);
+    assert_eq!(final_state.notices, 1);
+    assert_eq!(final_state.active, Generation::Successor);
+    for mut state in [old, final_state] {
+        state.active = Generation::Revoked;
+        assert!(!state.promote());
+        assert_eq!(state.active, Generation::Revoked);
+    }
+}

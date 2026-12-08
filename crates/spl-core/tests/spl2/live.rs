@@ -21,7 +21,7 @@ use std::{
 const ALPN: &[u8] = b"solstone-spl/2";
 type HomeWire = StreamOwned<ServerConnection, TcpStream>;
 type DeviceWire = StreamOwned<ClientConnection, TcpStream>;
-type Rows = Arc<Mutex<BTreeMap<Bytes, Keys>>>;
+type Rows = Arc<Mutex<BTreeMap<Bytes, (Keys, Option<Bytes>)>>>;
 
 fn exporter(
     conn: &rustls::ConnectionCommon<impl rustls::SideData>,
@@ -78,7 +78,7 @@ fn pem(name: &str, bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     )
 }
-fn signed_identity(f: &J, cb: &[u8], w: &[u8]) -> Bytes {
+fn signed_identity(f: &J, label: &[u8], cb: &[u8], w: &[u8]) -> Bytes {
     let mut scalar = [0; 32];
     scalar[31] = 1; // public synthetic fixture, generator point
     let spki = b(f, "spki");
@@ -88,13 +88,10 @@ fn signed_identity(f: &J, cb: &[u8], w: &[u8]) -> Bytes {
         &spki[26..],
     )
     .unwrap();
-    key.sign(
-        &SystemRandom::new(),
-        &fields(&[b"solstone/spl/pair/ident/v2", cb, w]),
-    )
-    .unwrap()
-    .as_ref()
-    .to_vec()
+    key.sign(&SystemRandom::new(), &fields(&[label, cb, w]))
+        .unwrap()
+        .as_ref()
+        .to_vec()
 }
 fn home_pair(wire: &mut HomeWire, fixture: &J, rows: &Rows, cb: &[u8], group: &str) {
     let w = take(wire, 16);
@@ -119,15 +116,10 @@ fn home_pair(wire: &mut HomeWire, fixture: &J, rows: &Rows, cb: &[u8], group: &s
         .unwrap()
         .expose()
         .to_vec();
-    let sig = signed_identity(fixture, cb, &w);
+    let sig = signed_identity(fixture, b"solstone/spl/pair/ident/v2", cb, &w);
     let ca = b(fixture, "ca");
     let bundle = if ver == 8 {
-        [
-            &[2][..],
-            &fields(&[b"https://relay.example", b"synthetic.dial.capability"]),
-            &2_051_222_400_u64.to_be_bytes(),
-        ]
-        .concat()
+        b(fixture, "relay_access")
     } else {
         vec![]
     };
@@ -171,7 +163,7 @@ fn home_pair(wire: &mut HomeWire, fixture: &J, rows: &Rows, cb: &[u8], group: &s
             )]
         )
     );
-    rows.lock().unwrap().insert(id.clone(), keys);
+    rows.lock().unwrap().insert(id.clone(), (keys, None));
     send_mux(
         wire,
         3,
@@ -203,14 +195,52 @@ fn home(mut wire: HomeWire, f: &J, rows: &Rows) {
         1 => {
             let auth = framed(1, &[&take(&mut wire, 50)]);
             let id = &auth[3..19];
-            let keys = rows.lock().unwrap().remove(id).unwrap();
+            let mut store = rows.lock().unwrap();
+            let (keys, parent) = store.get(id).unwrap().clone();
             verify_auth(&keys, id, &cb, &auth).unwrap();
-            assert_eq!(auth[2], 0);
             send(&mut wire, &verdict(&keys, id, &cb, &auth, 0));
-            println!(
-                "RECEIPT {}",
-                json!({"role":"home","stage":"auth","id":hex::encode(id),"group":group,"cb":hex::encode(h(&cb))})
-            );
+            if auth[2] == 1 {
+                assert!(parent.is_none());
+                let signature = signed_identity(f, b"solstone/spl/move/ident/v2", &cb, id);
+                let identity = framed(0x33, &[&fields(&[&signature])]);
+                send(&mut wire, &identity);
+                assert_eq!(take(&mut wire, 1), [0x31]);
+                let op = take(&mut wire, 16);
+                let nd = take(&mut wire, 32);
+                let csr = read_field(&mut wire);
+                assert_eq!(csr, b(f, "new_csr"));
+                let (_, request) = X509CertificationRequest::from_der(&csr).unwrap();
+                request.verify_signature().unwrap();
+                let successor = aws_lc_rs::rand::generate::<[u8; 16]>(&SystemRandom::new())
+                    .unwrap()
+                    .expose();
+                let nonce = aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
+                    .unwrap()
+                    .expose();
+                let leaf = b(f, "new_leaf");
+                let child = child_keys(f, &keys["kmig"], &op, &nd, &nonce, &successor, &leaf);
+                store.insert(successor.to_vec(), (child, Some(id.to_vec())));
+                send(
+                    &mut wire,
+                    &framed(0x32, &[&op, &successor, &nonce, &fields(&[&leaf])]),
+                );
+                println!(
+                    "RECEIPT {}",
+                    json!({"role":"home","stage":"move","id":hex::encode(id),"successor":hex::encode(successor),"cb":hex::encode(h(&cb)),"identity":hex::encode(h(&identity)),"decision":"send_move","group":group})
+                );
+            } else if let Some(parent) = parent {
+                store.remove(&parent).unwrap();
+                store.remove(id).unwrap();
+                println!(
+                    "RECEIPT {}",
+                    json!({"role":"home","stage":"successor","id":hex::encode(parent),"successor":hex::encode(id),"cb":hex::encode(h(&cb)),"group":group})
+                );
+            } else {
+                println!(
+                    "RECEIPT {}",
+                    json!({"role":"home","stage":"auth","id":hex::encode(id),"group":group,"cb":hex::encode(h(&cb))})
+                );
+            }
         }
         other => panic!("unexpected first frame {other}"),
     }
@@ -220,13 +250,16 @@ fn home(mut wire: HomeWire, f: &J, rows: &Rows) {
 fn device_config(cert: CertificateDer<'static>) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
-    let mut config = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     Arc::new(config)
@@ -263,6 +296,45 @@ fn dial(config: &Arc<ClientConfig>, addr: &str, relay: bool) -> DeviceWire {
     assert_eq!(tls.conn.alpn_protocol(), Some(ALPN));
     tls
 }
+fn read_field(wire: &mut impl Read) -> Bytes {
+    let size = u16::from_be_bytes(take(wire, 2).try_into().unwrap());
+    take(wire, usize::from(size))
+}
+fn child_keys(f: &J, mig: &[u8], op: &[u8], nd: &[u8], nh: &[u8], id: &[u8], leaf: &[u8]) -> Keys {
+    let base = expand(
+        &extract(&[nd, nh].concat(), mig),
+        &fields(&[b"solstone/spl/rekey/v2", op, id]),
+    );
+    generation(&base, &jid(f), id, &h(leaf))
+}
+fn verify_pair_body(fixture: &J, answer: &[u8], w: &[u8], cb: &[u8], relay: bool) {
+    let mut fields_in = &answer[16..];
+    let mut read_v = || {
+        let length = u16::from_be_bytes(fields_in[..2].try_into().unwrap()) as usize;
+        let slice = &fields_in[2..2 + length];
+        fields_in = &fields_in[2 + length..];
+        slice
+    };
+    assert_eq!(read_v(), b(fixture, "ca"));
+    let sig = read_v();
+    let bundle = read_v();
+    if relay {
+        assert_eq!(
+            checks::check(
+                "relay_access",
+                &json!({"bundle":hex::encode(bundle),"origin":"https://relay.example","jid":hex::encode(jid(fixture)),"now":1_800_000_000})
+            ),
+            json!({"usable":true})
+        );
+    } else {
+        assert!(bundle.is_empty());
+    }
+    assert!(fields_in.is_empty());
+    let spki = b(fixture, "spki");
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[26..])
+        .verify(&fields(&[b"solstone/spl/pair/ident/v2", cb, w]), sig)
+        .unwrap();
+}
 fn rust_client(fixture: &J, config: &Arc<ClientConfig>, addr: &str, relay: bool) {
     let mut tls = dial(config, addr, relay);
     let cb = exporter(&tls.conn, b"EXPORTER-Channel-Binding", &[]);
@@ -291,21 +363,7 @@ fn rust_client(fixture: &J, config: &Arc<ClientConfig>, addr: &str, relay: bool)
         )
     );
     let id = &answer[..16];
-    let mut fields_in = &answer[16..];
-    let mut read_v = || {
-        let length = u16::from_be_bytes(fields_in[..2].try_into().unwrap()) as usize;
-        let slice = &fields_in[2..2 + length];
-        fields_in = &fields_in[2 + length..];
-        slice
-    };
-    assert_eq!(read_v(), b(fixture, "ca"));
-    let sig = read_v();
-    let _bundle = read_v();
-    assert!(fields_in.is_empty());
-    let spki = b(fixture, "spki");
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[26..])
-        .verify(&fields(&[b"solstone/spl/pair/ident/v2", &cb, &w]), sig)
-        .unwrap();
+    verify_pair_body(fixture, &answer, &w, &cb, relay);
     let csr = b(fixture, "csr");
     let request = json!({"csr":pem("CERTIFICATE REQUEST",&csr),"device_label":"synthetic"});
     send_mux(
@@ -361,11 +419,73 @@ fn rust_client(fixture: &J, config: &Arc<ClientConfig>, addr: &str, relay: bool)
         "RECEIPT {}",
         json!({"role":"rust","stage":"auth","id":hex::encode(id),"cb":hex::encode(h(&cb))})
     );
+    drop(tls);
+    let move_key = keys["kmig"].clone();
+    drop(keys);
+    restored_client(fixture, config, addr, relay, id, &move_key);
+}
+fn restored_client(
+    fixture: &J,
+    config: &Arc<ClientConfig>,
+    addr: &str,
+    relay: bool,
+    id: &[u8],
+    move_key: &[u8],
+) {
+    let spki = b(fixture, "spki");
+    let mut keys = Keys::new();
+    for (name, label) in [
+        ("md2h", "solstone/spl/move/d2h/v2"),
+        ("mh2d", "solstone/spl/move/h2d/v2"),
+        ("rm", "solstone/spl/revoked/move/v2"),
+    ] {
+        keys.insert(name.into(), expand(move_key, &fields(&[label.as_bytes()])));
+    }
+
+    let mut tls = dial(config, addr, relay);
+    let cb = exporter(&tls.conn, b"EXPORTER-Channel-Binding", &[]);
+    let a = proof_auth(&keys, id, &cb, 1);
+    send(&mut tls, &a);
+    assert_eq!(action(&keys, id, &cb, &a, &take(&mut tls, 34)), "move-only");
+    assert_eq!(take(&mut tls, 1), [0x33]);
+    let identity = framed(0x33, &[&fields(&[&read_field(&mut tls)])]);
+    assert!(checks::move_identity(&identity, &cb, id, &spki));
+    let op = b(fixture, "op");
+    let nd = b(fixture, "nd");
+    let csr = b(fixture, "new_csr");
+    send(&mut tls, &framed(0x31, &[&op, &nd, &fields(&[&csr])]));
+    let fixed = take(&mut tls, 65);
+    let leaf = read_field(&mut tls);
+    let response = [fixed.as_slice(), &fields(&[&leaf])].concat();
+    assert!(checks::moved_check(&response, &op, &csr, &b(fixture, "ca")));
+    let child = &fixed[17..33];
+    let next = child_keys(fixture, move_key, &op, &nd, &fixed[33..65], child, &leaf);
+    println!(
+        "RECEIPT {}",
+        json!({"role":"rust","stage":"move","id":hex::encode(id),"successor":hex::encode(child),"cb":hex::encode(h(&cb)),"identity":hex::encode(h(&identity)),"decision":"send_move"})
+    );
+    drop(tls);
+    let mut tls = dial(config, addr, relay);
+    let cb = exporter(&tls.conn, b"EXPORTER-Channel-Binding", &[]);
+    let a = proof_auth(&next, child, &cb, 0);
+    send(&mut tls, &a);
+    assert_eq!(action(&next, child, &cb, &a, &take(&mut tls, 34)), "admit");
+    println!(
+        "RECEIPT {}",
+        json!({"role":"rust","stage":"successor","id":hex::encode(id),"successor":hex::encode(child),"cb":hex::encode(h(&cb))})
+    );
 }
 #[test]
 fn live_spl2() {
     let fixture: J = serde_json::from_str(include_str!("vectors.json")).unwrap();
-    let f = fixture["fixture"].clone();
+    let mut f = fixture["fixture"].clone();
+    let relay_case = fixture["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == "pair.relay")
+        .unwrap();
+    f["relay_access"] = relay_case["inputs"]["relay_bundle"].clone();
     let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
     let cert = CertificateParams::new(vec!["spl.local".into()])
         .unwrap()
@@ -399,7 +519,7 @@ fn live_spl2() {
     let count = if remote {
         std::env::var("SPL2_CONNECTIONS").unwrap().parse().unwrap()
     } else {
-        4
+        8
     };
     if remote {
         std::fs::write(std::env::var("SPL2_CERT_OUT").unwrap(), cert.as_ref()).unwrap();
@@ -426,4 +546,65 @@ fn live_spl2() {
         }
     }
     server.join().unwrap();
+}
+
+#[test]
+fn credential_free_client_when_requested() {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let cert = CertificateParams::new(vec!["spl.local".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap()
+        .der()
+        .clone();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let request = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .allow_unauthenticated()
+    .build()
+    .unwrap();
+    let mut server = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(request)
+        .with_single_cert(
+            vec![cert.clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    server.alpn_protocols = vec![ALPN.to_vec()];
+    let server = Arc::new(server);
+    let client = device_config(cert);
+    for relay in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let config = server.clone();
+        let peer = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+            assert_eq!(take(&mut stream, 1), [1]);
+            assert!(
+                stream
+                    .conn
+                    .peer_certificates()
+                    .is_none_or(<[CertificateDer<'_>]>::is_empty)
+            );
+            send(&mut stream, &[1]);
+        });
+        let mut wire = dial(&client, &addr, relay);
+        send(&mut wire, &[1]);
+        assert_eq!(take(&mut wire, 1), [1]);
+        peer.join().unwrap();
+        println!(
+            "CERT_REQUEST {} empty",
+            if relay { "relay" } else { "direct" }
+        );
+    }
 }

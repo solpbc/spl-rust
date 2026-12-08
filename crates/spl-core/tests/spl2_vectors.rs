@@ -280,6 +280,27 @@ fn action(keys: &Keys, id: &[u8], cb: &[u8], a: &[u8], v: &[u8]) -> &'static str
         "admit"
     }
 }
+fn canonical_origin(origin: &str, url: &url::Url) -> bool {
+    let valid_host = match url.host() {
+        Some(url::Host::Domain(name)) => {
+            name.len() <= 253
+                && name.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                })
+        }
+        Some(_) => true,
+        None => false,
+    };
+    valid_host
+        && url.scheme() == "https"
+        && url.port() != Some(0)
+        && url.origin().ascii_serialization() == origin
+}
 fn parse(w: &[u8]) -> Option<J> {
     match *w.first()? {
         7 if w.len() >= 5 && w[1] == 1 && (1..=4).contains(&w[2]) => {
@@ -306,14 +327,7 @@ fn parse(w: &[u8]) -> Option<J> {
                 std::str::from_utf8(&w[50..]).ok()?
             };
             let u = url::Url::parse(origin).ok()?;
-            if u.scheme() != "https"
-                || u.host().is_none()
-                || !u.username().is_empty()
-                || u.password().is_some()
-                || u.path() != "/"
-                || u.query().is_some()
-                || u.fragment().is_some()
-            {
+            if !canonical_origin(origin, &u) {
                 return None;
             }
             Some(
@@ -335,14 +349,15 @@ fn home_state(i: &J, id: &[u8]) -> J {
     let age = i["age"].as_u64().unwrap();
     let row = i["row"].as_str().unwrap();
     if verify_auth(&limited, id, &cb, &a).is_err()
-        || (row == "provisional" && (age >= 900 || a[2] != 0))
+        || (matches!(row, "provisional" | "pending_move") && age >= 900)
+        || (matches!(row, "provisional" | "pending_move" | "pending_migration") && a[2] != 0)
         || (row == "revoked" && age >= 90 * 86400)
     {
         return json!({"action":"unknown"});
     }
     let state = match row {
         "revoked" => "revoke",
-        "provisional" => "promote",
+        "provisional" | "pending_move" | "pending_migration" => "promote",
         _ if a[2] == 1 => "move-only",
         _ => "admit",
     };
@@ -428,12 +443,16 @@ fn run(fixture: &J, keys: &Keys, case: &J) -> J {
                 None => json!({"result":"reject", "response":""}),
             }
         }
-        other => panic!("unimplemented operation {other}"),
+        other => checks::check(other, i),
     }
 }
 #[test]
 fn draft_spl2_corpus() {
     let corpus: J = serde_json::from_str(include_str!("spl2/vectors.json")).unwrap();
+    println!(
+        "CORPUS_SHA256 {}",
+        hex::encode(h(include_bytes!("spl2/vectors.json")))
+    );
     let f = &corpus["fixture"];
     let (_, keys) = pair(f, 7, &[]);
     let mut seen = std::collections::BTreeSet::new();
@@ -453,3 +472,6 @@ mod restore;
 
 #[path = "spl2/boundaries.rs"]
 mod boundaries;
+
+#[path = "spl2/checks.rs"]
+mod checks;

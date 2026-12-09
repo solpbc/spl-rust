@@ -612,11 +612,12 @@ impl HttpStreamAssembler {
                 return Ok(out);
             };
             let (status, headers) = http::parse_head(&self.head_buf[..split])?;
-            self.chunked = headers
-                .iter()
-                .find(|(k, _)| k == "transfer-encoding")
-                .map(|(_, v)| v.eq_ignore_ascii_case("chunked"))
-                .unwrap_or(false);
+            self.chunked = http::status_permits_body(status)
+                && headers
+                    .iter()
+                    .find(|(k, _)| k == "transfer-encoding")
+                    .map(|(_, v)| v.eq_ignore_ascii_case("chunked"))
+                    .unwrap_or(false);
             self.head_emitted = true;
             out.events
                 .push(StreamEvent::uncosted(StreamItem::Head(HttpHead {
@@ -2102,5 +2103,47 @@ mod tests {
         let asm = ResponseAssembler::new(1);
         assert_eq!(asm.cap, MAX_ASSEMBLED_BYTES);
         assert_eq!(MAX_ASSEMBLED_BYTES, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn http_stream_assembler_does_not_dechunk_bodyless_statuses() {
+        for status in [103u16, 204, 304] {
+            for stray in [&b"0\r\n\r\n"[..], &b"5\r\n"[..], &b"not-hex"[..]] {
+                let mut asm = HttpStreamAssembler::new();
+                let head =
+                    format!("HTTP/1.1 {status} Status\r\nTransfer-Encoding: chunked\r\n\r\n");
+                let head_out = asm.feed_data(head.as_bytes()).unwrap();
+                assert!(matches!(
+                    head_out.events.as_slice(),
+                    [StreamEvent {
+                        item: StreamItem::Head(HttpHead { status: s, .. }),
+                        wire_cost: 0,
+                    }] if *s == status
+                ));
+
+                let body_out = asm.feed_data(stray).unwrap();
+                assert_eq!(
+                    body_out.events,
+                    vec![StreamEvent {
+                        item: StreamItem::Body(stray.to_vec()),
+                        wire_cost: stray.len() as u64,
+                    }],
+                    "status={status} stray={stray:?}"
+                );
+            }
+        }
+
+        let mut ok_asm = HttpStreamAssembler::new();
+        ok_asm
+            .feed_data(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        let ok_out = ok_asm.feed_data(b"5\r\nhello\r\n0\r\n\r\n").unwrap();
+        assert_eq!(
+            ok_out.events,
+            vec![StreamEvent {
+                item: StreamItem::Body(b"hello".to_vec()),
+                wire_cost: 15,
+            }]
+        );
     }
 }

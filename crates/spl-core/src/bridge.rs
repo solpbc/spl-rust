@@ -548,6 +548,8 @@ fn should_preserve_response_header(name: &str) -> bool {
             | "last-modified"
             | "expires"
             | "vary"
+            | "date"
+            | "age"
             | "accept-ranges"
             | "content-range"
             | "www-authenticate"
@@ -1164,6 +1166,60 @@ mod tests {
         assert!(!headers.iter().any(|(name, _)| matches!(
             name.as_str(),
             "content-length" | "transfer-encoding" | "connection" | "x-debug"
+        )));
+    }
+
+    #[test]
+    fn response_headers_preserve_date_and_age_and_strip_pragma() {
+        let names = names();
+        let upstream = vec![
+            ("Cache-Control".to_string(), "max-age=60".to_string()),
+            ("ETag".to_string(), "\"v1\"".to_string()),
+            (
+                "Last-Modified".to_string(),
+                "Tue, 08 Dec 2026 12:00:00 GMT".to_string(),
+            ),
+            (
+                "Expires".to_string(),
+                "Tue, 08 Dec 2026 12:01:00 GMT".to_string(),
+            ),
+            ("Vary".to_string(), "Accept-Encoding".to_string()),
+            (
+                "Date".to_string(),
+                "Tue, 08 Dec 2026 12:00:30 GMT".to_string(),
+            ),
+            ("Age".to_string(), "30".to_string()),
+            ("Pragma".to_string(), "no-cache".to_string()),
+            ("Content-Length".to_string(), "42".to_string()),
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+            ("Connection".to_string(), "close".to_string()),
+            ("X-Debug".to_string(), "drop".to_string()),
+        ];
+
+        let headers = response_headers(
+            &upstream,
+            &["journal.example".to_string()],
+            "http://127.0.0.1:49152",
+            &names,
+        );
+
+        for expected in [
+            ("cache-control", "max-age=60"),
+            ("etag", "\"v1\""),
+            ("last-modified", "Tue, 08 Dec 2026 12:00:00 GMT"),
+            ("expires", "Tue, 08 Dec 2026 12:01:00 GMT"),
+            ("vary", "Accept-Encoding"),
+            ("date", "Tue, 08 Dec 2026 12:00:30 GMT"),
+            ("age", "30"),
+        ] {
+            assert!(
+                headers.contains(&(expected.0.to_string(), expected.1.to_string())),
+                "missing expected header {expected:?} in {headers:?}"
+            );
+        }
+        assert!(!headers.iter().any(|(name, _)| matches!(
+            name.as_str(),
+            "pragma" | "content-length" | "transfer-encoding" | "connection" | "x-debug"
         )));
     }
 

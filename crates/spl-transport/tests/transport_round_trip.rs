@@ -6390,3 +6390,704 @@ async fn listenerless_authenticated_bridge_preserves_redirects_and_cancels_uploa
     assert_eq!(final_status.active_requests, 0);
     server.abort();
 }
+
+async fn early_final_response_with_head(
+    server: &mut PersistentBridgeServer,
+    port: u16,
+    method: &'static str,
+    target: &'static str,
+    upstream_status: &'static str,
+    upstream_headers: &[(&str, &str)],
+    upstream_body: &[u8],
+) -> Vec<u8> {
+    let client = tokio::spawn(async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let declared = INITIAL_WINDOW;
+        let head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nContent-Length: {declared}\r\n\r\n",
+            loopback_host(port)
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&vec![b'P'; 32 * 1024]).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        response
+    });
+    let first = server.next_frame().await;
+    let stream_id = first.stream_id;
+    assert!(first.cumulative_data < INITIAL_WINDOW);
+    let mut wire = format!("HTTP/1.1 {upstream_status}\r\n").into_bytes();
+    for (name, value) in upstream_headers {
+        wire.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(upstream_body);
+    server.send_frame(stream_id, FLAG_DATA | FLAG_CLOSE, &wire);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), client)
+        .await
+        .expect("early final response should terminate the local request")
+        .unwrap();
+    loop {
+        let event = server.next_frame().await;
+        if event.stream_id == stream_id && event.flags & FLAG_RESET != 0 {
+            break;
+        }
+    }
+    response
+}
+
+fn stream_path_bridge_policy() -> BridgePolicy {
+    BridgePolicy {
+        capability_gate: CapabilityGate::Disabled,
+        stream_response: Arc::new(|head| head.path().starts_with("/stream")),
+        ..BridgePolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn journal_bridge_forwards_date_and_age_on_200_and_304() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(stream_path_bridge_policy()).await;
+    let port = handle.port();
+
+    // 1. Buffered 304 with RFC-valid Content-Length metadata + Date/Age must succeed without 502 or Content-Length.
+    let client = tokio::spawn(raw_bridge_request(
+        port,
+        "GET",
+        "/buffered/asset",
+        Some(loopback_host(port)),
+        None,
+        &[("If-None-Match", "\"v1\"")],
+        b"",
+    ));
+    let req = server.next_request().await;
+    server.send_stream_head(
+        req.stream_id,
+        "304 Not Modified",
+        &[
+            ("ETag", "\"v1\""),
+            ("Cache-Control", "max-age=60"),
+            ("Date", "Tue, 08 Dec 2026 12:00:30 GMT"),
+            ("Age", "30"),
+            ("Content-Length", "1024"),
+        ],
+    );
+    server.close_stream(req.stream_id);
+    let resp = client.await.unwrap();
+    assert_eq!(response_status(&resp), 304);
+    assert_eq!(response_body(&resp), "");
+    let head = response_head(&resp);
+    assert!(declared_length(&head).is_empty(), "304 head={head}");
+    assert!(head.contains("etag: \"v1\"\r\n"), "{head}");
+    assert!(head.contains("cache-control: max-age=60\r\n"), "{head}");
+    assert!(
+        head.contains("date: tue, 08 dec 2026 12:00:30 gmt\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("age: 30\r\n"), "{head}");
+
+    // 2. Buffered 200 OK forwards Date and Age alongside Content-Length and body.
+    let client = tokio::spawn(raw_bridge_request(
+        port,
+        "GET",
+        "/buffered/fresh",
+        Some(loopback_host(port)),
+        None,
+        &[],
+        b"",
+    ));
+    let req = server.next_request().await;
+    server.send_stream_head(
+        req.stream_id,
+        "200 OK",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cache-Control", "max-age=60"),
+            ("Date", "Tue, 08 Dec 2026 12:00:30 GMT"),
+            ("Age", "12"),
+            ("Content-Length", "2"),
+        ],
+    );
+    server.send_body(req.stream_id, b"{}");
+    server.close_stream(req.stream_id);
+    let resp = client.await.unwrap();
+    assert_eq!(response_status(&resp), 200);
+    assert_eq!(response_body(&resp), "{}");
+    let head = response_head(&resp);
+    assert_eq!(declared_length(&head), vec![2]);
+    assert!(
+        head.contains("date: tue, 08 dec 2026 12:00:30 gmt\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("age: 12\r\n"), "{head}");
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_bodyless_responses_omit_content_length() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(stream_path_bridge_policy()).await;
+    let port = handle.port();
+
+    // Buffered and streaming GET on 304, 204, 103 with no framing, Content-Length, or Transfer-Encoding (empty body).
+    for path in ["/buffered/bodyless", "/stream/bodyless"] {
+        for (status_line, code) in [
+            ("304 Not Modified", 304u16),
+            ("204 No Content", 204),
+            ("103 Early Hints", 103),
+        ] {
+            for headers in [
+                &[][..],
+                &[("Content-Length", "64")][..],
+                &[("Transfer-Encoding", "chunked")][..],
+            ] {
+                let client = tokio::spawn(raw_bridge_request(
+                    port,
+                    "GET",
+                    path,
+                    Some(loopback_host(port)),
+                    None,
+                    &[],
+                    b"",
+                ));
+                let req = server.next_request().await;
+                server.send_stream_head(req.stream_id, status_line, headers);
+                server.close_stream(req.stream_id);
+                let resp = client.await.unwrap();
+                assert_eq!(
+                    response_status(&resp),
+                    code,
+                    "path={path} status={status_line} headers={headers:?}"
+                );
+                assert_eq!(response_body(&resp), "");
+                assert!(
+                    declared_length(&response_head(&resp)).is_empty(),
+                    "path={path} status={status_line} headers={headers:?} head={}",
+                    response_head(&resp)
+                );
+            }
+        }
+    }
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_bodyless_stray_bytes_and_reset_fail_closed() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(stream_path_bridge_policy()).await;
+    let port = handle.port();
+
+    // Buffered and streaming GET on 304, 204, 103 with stray wire bytes (raw and chunked) fail closed with 502.
+    for path in ["/buffered/stray", "/stream/stray"] {
+        for status_line in ["304 Not Modified", "204 No Content", "103 Early Hints"] {
+            for (headers, stray) in [
+                (&[][..], &b"smuggled"[..]),
+                (&[("Transfer-Encoding", "chunked")][..], &b"0\r\n\r\n"[..]),
+                (&[("Transfer-Encoding", "chunked")][..], &b"5\r\n"[..]),
+            ] {
+                let client = tokio::spawn(raw_bridge_request(
+                    port,
+                    "GET",
+                    path,
+                    Some(loopback_host(port)),
+                    None,
+                    &[],
+                    b"",
+                ));
+                let req = server.next_request().await;
+                server.send_stream_head(req.stream_id, status_line, headers);
+                server.send_body(req.stream_id, stray);
+                server.close_stream(req.stream_id);
+                let resp = client.await.unwrap();
+                assert_eq!(
+                    response_status(&resp),
+                    502,
+                    "expected 502 for path={path} status={status_line} headers={headers:?} stray={stray:?}"
+                );
+                assert_eq!(response_body(&resp), "journal unreachable");
+            }
+        }
+    }
+
+    // Buffered GET on 304 with stray bytes fails closed immediately without waiting for CLOSE.
+    let client = tokio::spawn(raw_bridge_request(
+        port,
+        "GET",
+        "/buffered/stray-open",
+        Some(loopback_host(port)),
+        None,
+        &[],
+        b"",
+    ));
+    let req = server.next_request().await;
+    server.send_stream_head(req.stream_id, "304 Not Modified", &[]);
+    server.send_body(req.stream_id, b"smuggled");
+    let resp = client.await.unwrap();
+    assert_eq!(response_status(&resp), 502);
+    assert_eq!(response_body(&resp), "journal unreachable");
+
+    // Streaming GET on 304, 204, 103 reset before CLOSE fails closed with 502.
+    for status_line in ["304 Not Modified", "204 No Content", "103 Early Hints"] {
+        let client = tokio::spawn(raw_bridge_request(
+            port,
+            "GET",
+            "/stream/reset",
+            Some(loopback_host(port)),
+            None,
+            &[],
+            b"",
+        ));
+        let req = server.next_request().await;
+        server.send_stream_head(req.stream_id, status_line, &[]);
+        server.reset_stream(req.stream_id);
+        let resp = client.await.unwrap();
+        assert_eq!(
+            response_status(&resp),
+            502,
+            "expected 502 on reset before CLOSE for {status_line}"
+        );
+    }
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_head_bodyless_statuses_omit_content_length() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(stream_path_bridge_policy()).await;
+    let port = handle.port();
+
+    for path in ["/buffered/head", "/stream/head"] {
+        // HEAD on 103, 204, 304 never emits Content-Length and discards stray bytes without 502.
+        for (status_line, code) in [
+            ("103 Early Hints", 103u16),
+            ("204 No Content", 204),
+            ("304 Not Modified", 304),
+        ] {
+            for (headers, stray) in [
+                (&[][..], &b""[..]),
+                (&[("Content-Length", "64")][..], &b""[..]),
+                (&[("Content-Length", "64")][..], &b"ignored-stray"[..]),
+                (
+                    &[("Transfer-Encoding", "chunked"), ("Content-Length", "64")][..],
+                    &b"not-valid-chunked"[..],
+                ),
+            ] {
+                let client = tokio::spawn(raw_bridge_request(
+                    port,
+                    "HEAD",
+                    path,
+                    Some(loopback_host(port)),
+                    None,
+                    &[],
+                    b"",
+                ));
+                let req = server.next_request().await;
+                server.send_stream_head(req.stream_id, status_line, headers);
+                if !stray.is_empty() {
+                    server.send_body(req.stream_id, stray);
+                }
+                server.close_stream(req.stream_id);
+                let resp = client.await.unwrap();
+                assert_eq!(
+                    response_status(&resp),
+                    code,
+                    "path={path} status={status_line} headers={headers:?} stray={stray:?}"
+                );
+                assert_eq!(response_body(&resp), "");
+                assert!(
+                    declared_length(&response_head(&resp)).is_empty(),
+                    "path={path} status={status_line} headers={headers:?} head={}",
+                    response_head(&resp)
+                );
+            }
+        }
+    }
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_head_200_preserves_or_omits_content_length() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(stream_path_bridge_policy()).await;
+    let port = handle.port();
+
+    for path in ["/buffered/head", "/stream/head"] {
+        // HEAD on 200 without Content-Length or with Transfer-Encoding omits Content-Length.
+        for headers in [
+            &[("Content-Type", "text/plain")][..],
+            &[
+                ("Content-Type", "text/plain"),
+                ("Transfer-Encoding", "chunked"),
+                ("Content-Length", "64"),
+            ][..],
+        ] {
+            let client = tokio::spawn(raw_bridge_request(
+                port,
+                "HEAD",
+                path,
+                Some(loopback_host(port)),
+                None,
+                &[],
+                b"",
+            ));
+            let req = server.next_request().await;
+            server.send_stream_head(req.stream_id, "200 OK", headers);
+            server.close_stream(req.stream_id);
+            let resp = client.await.unwrap();
+            assert_eq!(response_status(&resp), 200);
+            assert_eq!(response_body(&resp), "");
+            assert!(
+                declared_length(&response_head(&resp)).is_empty(),
+                "path={path} headers={headers:?} head={}",
+                response_head(&resp)
+            );
+        }
+
+        // HEAD on 200 with explicit Content-Length (42 or 0) preserves it.
+        for expected in [42usize, 0] {
+            let cl = expected.to_string();
+            let client = tokio::spawn(raw_bridge_request(
+                port,
+                "HEAD",
+                path,
+                Some(loopback_host(port)),
+                None,
+                &[],
+                b"",
+            ));
+            let req = server.next_request().await;
+            server.send_stream_head(
+                req.stream_id,
+                "200 OK",
+                &[("Content-Type", "text/plain"), ("Content-Length", &cl)],
+            );
+            server.close_stream(req.stream_id);
+            let resp = client.await.unwrap();
+            assert_eq!(response_status(&resp), 200);
+            assert_eq!(response_body(&resp), "");
+            assert_eq!(
+                declared_length(&response_head(&resp)),
+                vec![expected],
+                "path={path} expected={expected}"
+            );
+        }
+    }
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_early_final_response_framing_for_bodyless_and_head() {
+    let policy = BridgePolicy {
+        capability_gate: CapabilityGate::Disabled,
+        ..BridgePolicy::default()
+    };
+    let (handle, mut server) = start_bridge_with_persistent_server_policy(policy).await;
+    let port = handle.port();
+
+    // Non-HEAD early-final 304 (with and without upstream Content-Length) omits Content-Length.
+    for headers in [&[][..], &[("Content-Length", "64")][..]] {
+        let resp = early_final_response_with_head(
+            &mut server,
+            port,
+            "POST",
+            "/early-304",
+            "304 Not Modified",
+            headers,
+            b"",
+        )
+        .await;
+        assert_eq!(response_status(&resp), 304);
+        assert_eq!(response_body(&resp), "");
+        assert!(
+            declared_length(&response_head(&resp)).is_empty(),
+            "POST early 304 headers={headers:?} head={}",
+            response_head(&resp)
+        );
+    }
+
+    // Non-HEAD early-final 409 preserves Content-Length: 0.
+    let resp = early_final_response_with_head(
+        &mut server,
+        port,
+        "POST",
+        "/early-409",
+        "409 Conflict",
+        &[("Content-Length", "5")],
+        b"early",
+    )
+    .await;
+    assert_eq!(response_status(&resp), 409);
+    assert_eq!(response_body(&resp), "");
+    assert_eq!(declared_length(&response_head(&resp)), vec![0]);
+
+    // HEAD early-final 409 without Content-Length, 409 with TE+CL, and 304 with CL omit Content-Length.
+    for (status_line, code, headers) in [
+        ("409 Conflict", 409u16, &[][..]),
+        (
+            "409 Conflict",
+            409,
+            &[("Transfer-Encoding", "chunked"), ("Content-Length", "64")][..],
+        ),
+        ("304 Not Modified", 304, &[("Content-Length", "64")][..]),
+    ] {
+        let resp = early_final_response_with_head(
+            &mut server,
+            port,
+            "HEAD",
+            "/early-head",
+            status_line,
+            headers,
+            b"",
+        )
+        .await;
+        assert_eq!(response_status(&resp), code);
+        assert_eq!(response_body(&resp), "");
+        assert!(
+            declared_length(&response_head(&resp)).is_empty(),
+            "HEAD early {status_line} headers={headers:?} head={}",
+            response_head(&resp)
+        );
+    }
+
+    // HEAD early-final 409 with Content-Length: 42 preserves it; HEAD early-final 200 -> 502 with zero body bytes.
+    let resp = early_final_response_with_head(
+        &mut server,
+        port,
+        "HEAD",
+        "/early-head-409-cl",
+        "409 Conflict",
+        &[("Content-Length", "42")],
+        b"",
+    )
+    .await;
+    assert_eq!(response_status(&resp), 409);
+    assert_eq!(response_body(&resp), "");
+    assert_eq!(declared_length(&response_head(&resp)), vec![42]);
+
+    let resp = early_final_response_with_head(
+        &mut server,
+        port,
+        "HEAD",
+        "/early-head-200",
+        "200 OK",
+        &[("Content-Length", "5")],
+        b"early",
+    )
+    .await;
+    assert_eq!(response_status(&resp), 502);
+    assert_eq!(response_body(&resp), "");
+    assert_eq!(
+        declared_length(&response_head(&resp)),
+        vec!["journal unreachable".len()]
+    );
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+fn local_response_bridge_policy() -> BridgePolicy {
+    BridgePolicy {
+        capability_gate: CapabilityGate::Enabled,
+        max_request_body_bytes: 16,
+        local_response: Arc::new(|head, _| match head.path() {
+            "/local-204" => Some(journal_bridge::LocalResponse {
+                status: 204,
+                content_type: String::new(),
+                body: b"must-not-be-written".to_vec(),
+            }),
+            "/local-304" => Some(journal_bridge::LocalResponse {
+                status: 304,
+                content_type: "   ".to_string(),
+                body: b"must-not-be-written".to_vec(),
+            }),
+            "/local-200" => Some(journal_bridge::LocalResponse {
+                status: 200,
+                content_type: "text/plain".to_string(),
+                body: b"local-body".to_vec(),
+            }),
+            _ => None,
+        }),
+        ..BridgePolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn journal_bridge_local_bodyless_responses_omit_length_type_and_body() {
+    let (handle, server) =
+        start_bridge_with_persistent_server_policy(local_response_bridge_policy()).await;
+    let port = handle.port();
+    let cap = capability_from(&handle);
+
+    // Bodyless LocalResponse (204/304) with non-empty body and blank content_type on both GET and HEAD.
+    for method in ["GET", "HEAD"] {
+        for (path, code) in [("/local-204", 204u16), ("/local-304", 304)] {
+            let resp = raw_bridge_request(
+                port,
+                method,
+                path,
+                Some(loopback_host(port)),
+                Some(cap_cookie(&cap)),
+                &[],
+                b"",
+            )
+            .await;
+            assert_eq!(response_status(&resp), code, "{method} {path}");
+            assert_eq!(response_body(&resp), "", "{method} {path}");
+            let head = response_head(&resp);
+            assert!(declared_length(&head).is_empty(), "{method} {path} {head}");
+            assert!(!head.contains("content-type:"), "{method} {path} {head}");
+        }
+    }
+
+    // HEAD to LocalResponse 200 preserves Content-Length and writes zero body bytes.
+    let resp = raw_bridge_request(
+        port,
+        "HEAD",
+        "/local-200",
+        Some(loopback_host(port)),
+        Some(cap_cookie(&cap)),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(response_status(&resp), 200);
+    assert_eq!(response_body(&resp), "");
+    assert_eq!(declared_length(&response_head(&resp)), vec![10]);
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_local_head_error_responses_write_zero_body_bytes() {
+    let (handle, mut server) =
+        start_bridge_with_persistent_server_policy(local_response_bridge_policy()).await;
+    let port = handle.port();
+    let cap = capability_from(&handle);
+
+    // HEAD to local 403 (bad capability), 404 (reserved grant route on loopback), 405 (bootstrap), and 413 (oversize).
+    let resp_403 = raw_bridge_request(
+        port,
+        "HEAD",
+        "/local-200",
+        Some(loopback_host(port)),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(response_status(&resp_403), 403);
+    assert_eq!(response_body(&resp_403), "");
+    assert_eq!(declared_length(&response_head(&resp_403)), vec![9]);
+
+    let resp_404 = raw_bridge_request(
+        port,
+        "HEAD",
+        journal_bridge::BROWSER_GRANT_ROUTE,
+        Some(loopback_host(port)),
+        Some(cap_cookie(&cap)),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(response_status(&resp_404), 404);
+    assert_eq!(response_body(&resp_404), "");
+    assert_eq!(declared_length(&response_head(&resp_404)), vec![9]);
+
+    let resp_405 = raw_bridge_request(
+        port,
+        "HEAD",
+        spl_core::bridge::BOOTSTRAP_ROUTE,
+        Some(loopback_host(port)),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(response_status(&resp_405), 405);
+    assert_eq!(response_body(&resp_405), "");
+    assert_eq!(declared_length(&response_head(&resp_405)), vec![9]);
+
+    let resp_413 = raw_bridge_bytes(
+        port,
+        format!(
+            "HEAD /local-200 HTTP/1.1\r\nHost: {}\r\nContent-Length: 32\r\n\r\n",
+            loopback_host(port)
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(response_status(&resp_413), 413);
+    assert_eq!(response_body(&resp_413), "");
+    assert_eq!(declared_length(&response_head(&resp_413)), vec![17]);
+
+    // HEAD hitting local 502 (upstream reset before head) writes zero body bytes.
+    let client = tokio::spawn(raw_bridge_request(
+        port,
+        "HEAD",
+        "/upstream-reset",
+        Some(loopback_host(port)),
+        Some(cap_cookie(&cap)),
+        &[],
+        b"",
+    ));
+    let req = server.next_request().await;
+    server.reset_stream(req.stream_id);
+    let resp_502 = client.await.unwrap();
+    assert_eq!(response_status(&resp_502), 502);
+    assert_eq!(response_body(&resp_502), "");
+    assert_eq!(
+        declared_length(&response_head(&resp_502)),
+        vec!["journal unreachable".len()]
+    );
+
+    handle.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn journal_bridge_head_dial_failure_502_writes_zero_body_bytes() {
+    let (cert, _) = self_signed();
+    let pin = spl_core::ca::sha256(cert.as_ref())[..16].to_vec();
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_handle = start_bridge_with_policy(
+        transport_credential(pin, dead_port),
+        BridgePolicy {
+            capability_gate: CapabilityGate::Disabled,
+            ..BridgePolicy::default()
+        },
+    )
+    .await;
+    let dead_resp = raw_bridge_request(
+        dead_handle.port(),
+        "HEAD",
+        "/dial-fail",
+        Some(loopback_host(dead_handle.port())),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(response_status(&dead_resp), 502);
+    assert_eq!(response_body(&dead_resp), "");
+    assert_eq!(
+        declared_length(&response_head(&dead_resp)),
+        vec!["journal unreachable".len()]
+    );
+    dead_handle.shutdown_and_wait().await;
+}

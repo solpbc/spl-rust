@@ -57,6 +57,7 @@ use spl_core::bridge::{
     self, BOOTSTRAP_ROUTE, BridgeNames, FailureCategory, RejectReason, RequestFramingError,
     RequestHead,
 };
+use spl_core::http;
 use spl_core::mux::{StreamEnd, StreamItem};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -1283,7 +1284,7 @@ async fn handle_conn<S: LocalIo>(
         log_capability_reject(reason);
         let _ = until_shutdown(
             &mut shutdown,
-            write_local(&mut stream, 403, b"forbidden", "text/plain"),
+            write_local_text(&mut stream, &request_head.method, 403, b"forbidden"),
         )
         .await;
         return;
@@ -1292,27 +1293,22 @@ async fn handle_conn<S: LocalIo>(
     let snapshot = status_snapshot(&runtime.status);
     if let Some(response) = (runtime.local_response)(&request_head, &snapshot) {
         log_local_request(&request_head, "local");
-        let content_type = safe_content_type(&response.content_type);
         let _ = until_shutdown(
             &mut shutdown,
-            write_local(&mut stream, response.status, &response.body, content_type),
+            write_local(
+                &mut stream,
+                &request_head.method,
+                response.status,
+                &response.body,
+                &response.content_type,
+            ),
         )
         .await;
         return;
     }
 
     log_local_request(&request_head, "upstream");
-    let mut upstream_headers =
-        bridge::upstream_request_headers(&request_head, &runtime.bridge_names);
-    let attribution_headers = filtered_attribution_headers(
-        &request_head,
-        &runtime.bridge_names,
-        (runtime.attribution_headers)(&request_head),
-    );
-    for (name, _) in &attribution_headers {
-        upstream_headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
-    }
-    upstream_headers.extend(attribution_headers);
+    let upstream_headers = build_upstream_headers(&request_head, &runtime);
     let response_mode = if (runtime.stream_response)(&request_head) {
         ResponseMode::Streaming
     } else {
@@ -1326,6 +1322,24 @@ async fn handle_conn<S: LocalIo>(
         response_mode,
     };
     forward_upstream(stream, &runtime, request, &mut shutdown).await;
+}
+
+fn build_upstream_headers(
+    request_head: &RequestHead,
+    runtime: &BridgeRuntime,
+) -> Vec<(String, String)> {
+    let mut upstream_headers =
+        bridge::upstream_request_headers(request_head, &runtime.bridge_names);
+    let attribution_headers = filtered_attribution_headers(
+        request_head,
+        &runtime.bridge_names,
+        (runtime.attribution_headers)(request_head),
+    );
+    for (name, _) in &attribution_headers {
+        upstream_headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+    }
+    upstream_headers.extend(attribution_headers);
+    upstream_headers
 }
 
 async fn until_shutdown<F>(shutdown: &mut watch::Receiver<bool>, future: F) -> Option<F::Output>
@@ -1430,7 +1444,7 @@ async fn answer_reserved_route<S: LocalIo>(
         if grant {
             handle_browser_grant(stream, request_head, runtime).await;
         } else {
-            write_local(stream, 404, b"not found", "text/plain").await;
+            write_local_text(stream, &request_head.method, 404, b"not found").await;
         }
     };
     let _ = until_shutdown(shutdown, answer).await;
@@ -1446,28 +1460,34 @@ async fn handle_browser_grant<S: LocalIo>(
     runtime: &BridgeRuntime,
 ) {
     if request_head.method != "POST" {
-        write_local(stream, 405, b"method not allowed", "text/plain").await;
+        write_local_text(stream, &request_head.method, 405, b"method not allowed").await;
         return;
     }
     let Some(destination) = grant_destination(request_head.query()) else {
-        write_local(stream, 400, b"bad request", "text/plain").await;
+        write_local_text(stream, &request_head.method, 400, b"bad request").await;
         return;
     };
     let Some(loopback) = runtime.loopback.as_ref() else {
-        write_local(stream, 409, b"no loopback listener", "text/plain").await;
+        write_local_text(stream, &request_head.method, 409, b"no loopback listener").await;
         return;
     };
     let url = match (&loopback.capability, loopback.browser_authorizer.as_ref()) {
         (CapabilityState::Disabled, _) => format!("{}{destination}", loopback.loopback_origin),
         (CapabilityState::Enabled(_), Some(authorizer)) => {
             let Ok(url) = authorizer.issue_validated_url(&destination) else {
-                write_local(stream, 500, b"internal error", "text/plain").await;
+                write_local_text(stream, &request_head.method, 500, b"internal error").await;
                 return;
             };
             url
         }
         (CapabilityState::Enabled(_), None) => {
-            write_local(stream, 409, b"no single-use browser links", "text/plain").await;
+            write_local_text(
+                stream,
+                &request_head.method,
+                409,
+                b"no single-use browser links",
+            )
+            .await;
             return;
         }
     };
@@ -1529,12 +1549,12 @@ async fn handle_bootstrap<S: LocalIo>(
 ) {
     if bridge::check_loopback_host(request_head, port).is_err() {
         log_capability_reject(RejectReason::BadHost);
-        write_local(stream, 403, b"forbidden", "text/plain").await;
+        write_local_text(stream, &request_head.method, 403, b"forbidden").await;
         return;
     }
     if request_head.method != "GET" {
         log_capability_reject(RejectReason::BadMethod);
-        write_local(stream, 405, b"forbidden", "text/plain").await;
+        write_local_text(stream, &request_head.method, 405, b"forbidden").await;
         return;
     }
 
@@ -1557,7 +1577,7 @@ async fn handle_bootstrap<S: LocalIo>(
     };
     if !cap_ok {
         log_capability_reject(RejectReason::BadCapability);
-        write_local(stream, 403, b"forbidden", "text/plain").await;
+        write_local_text(stream, &request_head.method, 403, b"forbidden").await;
         return;
     }
 
@@ -1716,6 +1736,12 @@ enum ResponseControl {
     Handled,
 }
 
+struct DeferredHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+    content_length: Option<u64>,
+}
+
 struct ResponseForwarder<'a, W> {
     write: W,
     runtime: &'a BridgeRuntime,
@@ -1731,10 +1757,10 @@ struct ResponseForwarder<'a, W> {
     /// The final declared byte, written only once the journal ends the stream
     /// cleanly, so an early or overlong end always leaves the body short.
     held_last: Option<u8>,
-    /// The head of a streamed response that declared an empty body, written
-    /// only once the journal ends the stream, so an unexpected body can still
-    /// become a local 502.
-    deferred_head: Option<(u16, Vec<(String, String)>)>,
+    /// The head of a streamed response that allows no body (a bodyless status
+    /// or `Content-Length: 0`), written only once the journal ends the stream
+    /// cleanly, so an unexpected body or reset can still become a local 502.
+    deferred_head: Option<DeferredHead>,
 }
 
 impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
@@ -1791,12 +1817,7 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
         if rx.early_final_status().is_some() {
             upload.stop();
             if (200..300).contains(&head.status) {
-                log_upstream_io_failure();
-                let _ = until_shutdown(
-                    shutdown,
-                    write_local(&mut self.write, 502, b"journal unreachable", "text/plain"),
-                )
-                .await;
+                self.write_unreachable(shutdown).await;
             } else {
                 let _ = until_shutdown(
                     shutdown,
@@ -1812,22 +1833,23 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
         }
 
         let headers = self.runtime.response_headers(&head.headers);
+        let body_permitted = http::status_permits_body(head.status);
         // A finite streamed body keeps the length the journal declared, so a
         // caller can tell a body that ended early from a complete one. A body
         // with no declared length, such as an event stream, stays delimited by
-        // the connection close. `response_headers` has already removed the
+        // the connection close. Bodyless statuses (1xx, 204, 304) never carry
+        // a Content-Length header. `response_headers` has already removed the
         // upstream field, so this is the only length header written.
-        let content_length = if self.request_head.method == "HEAD" {
-            Some(upstream_content_length(&head.headers).unwrap_or(0))
-        } else if status_permits_body(head.status) && !has_transfer_encoding(&head.headers) {
-            upstream_content_length(&head.headers)
-        } else {
-            None
-        };
+        let content_length =
+            response_content_length(&self.request_head.method, head.status, &head.headers, None);
         if self.request_head.method != "HEAD" {
             self.declared_len = content_length;
-            if content_length == Some(0) {
-                self.deferred_head = Some((head.status, headers));
+            if !body_permitted || content_length == Some(0) {
+                self.deferred_head = Some(DeferredHead {
+                    status: head.status,
+                    headers,
+                    content_length,
+                });
                 return ResponseControl::Continue;
             }
         }
@@ -1851,7 +1873,21 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
         shutdown: &mut watch::Receiver<bool>,
     ) -> ResponseControl {
         if matches!(self.mode, ResponseMode::Buffered) {
-            self.body.extend_from_slice(bytes);
+            if self.request_head.method != "HEAD"
+                && self
+                    .head
+                    .as_ref()
+                    .is_some_and(|head| !http::status_permits_body(head.status))
+            {
+                return if bytes.is_empty() {
+                    ResponseControl::Continue
+                } else {
+                    ResponseControl::Incomplete
+                };
+            }
+            if self.request_head.method != "HEAD" {
+                self.body.extend_from_slice(bytes);
+            }
             return ResponseControl::Continue;
         }
         if self.deferred_head.is_some() {
@@ -1910,9 +1946,15 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
         shutdown: &mut watch::Receiver<bool>,
     ) {
         if matches!(self.mode, ResponseMode::Streaming) {
-            if let Some((status, headers)) = self.deferred_head.take() {
+            if let Some(deferred) = self.deferred_head.take() {
                 let _ = until_shutdown(shutdown, async {
-                    write_stream_head(&mut self.write, status, &headers, Some(0)).await?;
+                    write_stream_head(
+                        &mut self.write,
+                        deferred.status,
+                        &deferred.headers,
+                        deferred.content_length,
+                    )
+                    .await?;
                     self.write.shutdown().await
                 })
                 .await;
@@ -1935,57 +1977,43 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
                 }
                 let _ = until_shutdown(shutdown, self.write.shutdown()).await;
             } else {
-                log_upstream_io_failure();
-                let _ = until_shutdown(
-                    shutdown,
-                    write_local(&mut self.write, 502, b"journal unreachable", "text/plain"),
-                )
-                .await;
+                self.write_unreachable(shutdown).await;
             }
             return;
         }
 
-        let Some(head) = self.head else {
-            log_upstream_io_failure();
-            let _ = until_shutdown(
-                shutdown,
-                write_local(&mut self.write, 502, b"journal unreachable", "text/plain"),
-            )
-            .await;
+        let Some(head) = self.head.take() else {
+            self.write_unreachable(shutdown).await;
             return;
         };
-        if self.request_head.method != "HEAD"
-            && upstream_content_length(&head.headers)
+        let body_permitted = http::status_permits_body(head.status);
+        let bad_body_length = if self.request_head.method == "HEAD" {
+            false
+        } else if !body_permitted {
+            !self.body.is_empty()
+        } else {
+            upstream_content_length(&head.headers)
                 .is_some_and(|declared| declared != self.body.len() as u64)
-        {
-            log_upstream_io_failure();
-            let _ = until_shutdown(
-                shutdown,
-                write_local(&mut self.write, 502, b"journal unreachable", "text/plain"),
-            )
-            .await;
+        };
+        if bad_body_length {
+            self.write_unreachable(shutdown).await;
             return;
         }
         let headers = self.runtime.response_headers(&head.headers);
-        let body = if self.request_head.method == "HEAD" {
+        let body = if self.request_head.method == "HEAD" || !body_permitted {
             &[][..]
         } else {
             self.body.as_slice()
         };
-        let content_length = if self.request_head.method == "HEAD" {
-            upstream_content_length(&head.headers).unwrap_or(body.len() as u64)
-        } else {
-            body.len() as u64
-        };
+        let content_length = response_content_length(
+            &self.request_head.method,
+            head.status,
+            &head.headers,
+            Some(body.len() as u64),
+        );
         let write_result = until_shutdown(
             shutdown,
-            write_upstream_response(
-                &mut self.write,
-                head.status,
-                &headers,
-                body,
-                Some(content_length),
-            ),
+            write_upstream_response(&mut self.write, head.status, &headers, body, content_length),
         )
         .await;
         if !matches!(write_result, Some(Ok(()))) {
@@ -1998,17 +2026,27 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
         rx: &mut crate::journal_bridge_carrier::StreamRx,
         shutdown: &mut watch::Receiver<bool>,
     ) {
-        log_upstream_io_failure();
         rx.cancel();
         if matches!(self.mode, ResponseMode::Streaming) && self.head_written {
+            log_upstream_io_failure();
             let _ = until_shutdown(shutdown, self.write.shutdown()).await;
         } else {
-            let _ = until_shutdown(
-                shutdown,
-                write_local(&mut self.write, 502, b"journal unreachable", "text/plain"),
-            )
-            .await;
+            self.write_unreachable(shutdown).await;
         }
+    }
+
+    async fn write_unreachable(&mut self, shutdown: &mut watch::Receiver<bool>) {
+        log_upstream_io_failure();
+        let _ = until_shutdown(
+            shutdown,
+            write_local_text(
+                &mut self.write,
+                &self.request_head.method,
+                502,
+                b"journal unreachable",
+            ),
+        )
+        .await;
     }
 }
 
@@ -2047,7 +2085,12 @@ async fn forward_upstream<S: LocalIo>(
             let mut stream = stream;
             let _ = until_shutdown(
                 shutdown,
-                write_local(&mut stream, 502, b"journal unreachable", "text/plain"),
+                write_local_text(
+                    &mut stream,
+                    &request.head.method,
+                    502,
+                    b"journal unreachable",
+                ),
             )
             .await;
             return;
@@ -2059,31 +2102,8 @@ async fn forward_upstream<S: LocalIo>(
     let mut forwarder = ResponseForwarder::new(write, runtime, request.head, request.response_mode);
     let mut watch_client = true;
     let completed = loop {
-        let input = if upload.is_active() {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => DriverInput::Cancel,
-                item = rx.recv() => DriverInput::Upstream(item),
-                result = upload.advance(&mut read) => DriverInput::Body(result),
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => DriverInput::Cancel,
-                item = rx.recv() => DriverInput::Upstream(item),
-                observed = read.observe(), if watch_client => match observed {
-                    // FIN can be SHUT_WR. Pipelined bytes belong to no request we serve.
-                    // Leave either alone and stop watching the client.
-                    ClientRead::Data | ClientRead::Eof => {
-                        watch_client = false;
-                        continue;
-                    }
-                    // A TCP reset. On a local stream a dead client usually reads as
-                    // EOF instead, and the next failed write ends the response.
-                    ClientRead::Failed => DriverInput::Cancel,
-                },
-            }
-        };
+        let input =
+            next_driver_input(&mut upload, &mut read, &mut rx, shutdown, &mut watch_client).await;
 
         let item = match input {
             DriverInput::Cancel => {
@@ -2096,7 +2116,12 @@ async fn forward_upstream<S: LocalIo>(
                 rx.cancel();
                 let _ = until_shutdown(
                     shutdown,
-                    write_local(&mut forwarder.write, 400, b"bad request", "text/plain"),
+                    write_local_text(
+                        &mut forwarder.write,
+                        &request.head.method,
+                        400,
+                        b"bad request",
+                    ),
                 )
                 .await;
                 return;
@@ -2130,6 +2155,38 @@ async fn forward_upstream<S: LocalIo>(
     }
 }
 
+async fn next_driver_input<R: AsyncRead + Unpin>(
+    upload: &mut LocalBodyUpload,
+    read: &mut LocalReader<R>,
+    rx: &mut crate::journal_bridge_carrier::StreamRx,
+    shutdown: &mut watch::Receiver<bool>,
+    watch_client: &mut bool,
+) -> DriverInput {
+    loop {
+        if upload.is_active() {
+            return tokio::select! {
+                biased;
+                _ = shutdown.changed() => DriverInput::Cancel,
+                item = rx.recv() => DriverInput::Upstream(item),
+                result = upload.advance(read) => DriverInput::Body(result),
+            };
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => return DriverInput::Cancel,
+            item = rx.recv() => return DriverInput::Upstream(item),
+            observed = read.observe(), if *watch_client => match observed {
+                // FIN can be SHUT_WR. Pipelined bytes belong to no request we serve.
+                // Leave either alone and stop watching the client.
+                ClientRead::Data | ClientRead::Eof => *watch_client = false,
+                // A TCP reset. On a local stream a dead client usually reads as
+                // EOF instead, and the next failed write ends the response.
+                ClientRead::Failed => return DriverInput::Cancel,
+            },
+        }
+    }
+}
+
 async fn write_early_failure<W: AsyncWrite + Unpin>(
     write: &mut W,
     runtime: &BridgeRuntime,
@@ -2137,12 +2194,9 @@ async fn write_early_failure<W: AsyncWrite + Unpin>(
     head: &spl_core::mux::HttpHead,
 ) {
     let headers = runtime.response_headers(&head.headers);
-    let content_length = if request_head.method == "HEAD" {
-        upstream_content_length(&head.headers).unwrap_or(0)
-    } else {
-        0
-    };
-    let _ = write_upstream_response(write, head.status, &headers, &[], Some(content_length)).await;
+    let content_length =
+        response_content_length(&request_head.method, head.status, &head.headers, Some(0));
+    let _ = write_upstream_response(write, head.status, &headers, &[], content_length).await;
 }
 
 fn log_upstream_open_error(error: &TransportError) {
@@ -2185,7 +2239,7 @@ async fn read_validated_request_head<S: LocalIo>(
     let (head_bytes, body_prefix) = match read_request_head(stream).await {
         Ok(request) => request,
         Err(RequestReadError::Invalid) => {
-            write_local(stream, 400, b"bad request", "text/plain").await;
+            write_local_text(stream, "", 400, b"bad request").await;
             return None;
         }
         Err(RequestReadError::Io) => return None,
@@ -2199,12 +2253,12 @@ async fn read_validated_request_head<S: LocalIo>(
             } else {
                 b"bad request".as_slice()
             };
-            write_local(stream, status, body, "text/plain").await;
+            write_local_text(stream, "", status, body).await;
             return None;
         }
     };
     if validated.content_length > max_request_body_bytes {
-        write_local(stream, 413, b"payload too large", "text/plain").await;
+        write_local_text(stream, &validated.head.method, 413, b"payload too large").await;
         return None;
     }
     Some(ValidatedLocalRequestHead {
@@ -2260,17 +2314,35 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-async fn write_local<W>(stream: &mut W, status: u16, body: &[u8], content_type: &str)
+async fn write_local_text<W>(stream: &mut W, method: &str, status: u16, body: &[u8])
 where
     W: AsyncWrite + Unpin,
 {
-    let response = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        reason_phrase(status),
-        body.len()
-    );
+    write_local(stream, method, status, body, "text/plain").await;
+}
+
+async fn write_local<W>(stream: &mut W, method: &str, status: u16, body: &[u8], content_type: &str)
+where
+    W: AsyncWrite + Unpin,
+{
+    let body_permitted = http::status_permits_body(status);
+    let content_type = safe_content_type(content_type).trim();
+    let mut response = format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status));
+    if !content_type.is_empty() {
+        response.push_str("Content-Type: ");
+        response.push_str(content_type);
+        response.push_str("\r\n");
+    }
+    if body_permitted {
+        response.push_str("Content-Length: ");
+        response.push_str(&body.len().to_string());
+        response.push_str("\r\n");
+    }
+    response.push_str("Connection: close\r\n\r\n");
     let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.write_all(body).await;
+    if body_permitted && method != "HEAD" {
+        let _ = stream.write_all(body).await;
+    }
     let _ = stream.shutdown().await;
 }
 
@@ -2302,17 +2374,39 @@ where
     stream.shutdown().await
 }
 
+/// Compute the local `Content-Length` header value for an upstream response.
+///
+/// Bodyless statuses (`1xx`, `204`, `304`) never emit `Content-Length`. For
+/// `HEAD` and streaming responses, upstream `Content-Length` is preserved only
+/// when `Transfer-Encoding` is absent and is never synthesized as `0`.
+fn response_content_length(
+    method: &str,
+    status: u16,
+    upstream_headers: &[(String, String)],
+    buffered_body_len: Option<u64>,
+) -> Option<u64> {
+    if !http::status_permits_body(status) {
+        return None;
+    }
+    if method == "HEAD" {
+        return (!has_transfer_encoding(upstream_headers))
+            .then(|| upstream_content_length(upstream_headers))
+            .flatten();
+    }
+    match buffered_body_len {
+        Some(len) => Some(len),
+        None => (!has_transfer_encoding(upstream_headers))
+            .then(|| upstream_content_length(upstream_headers))
+            .flatten(),
+    }
+}
+
 /// Whether the upstream framed its body with a transfer coding, which takes
 /// precedence over any length it also declared.
 fn has_transfer_encoding(headers: &[(String, String)]) -> bool {
     headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
-}
-
-/// Whether a response with this status can carry a body, and so a length.
-fn status_permits_body(status: u16) -> bool {
-    !matches!(status, 100..=199 | 204 | 304)
 }
 
 fn upstream_content_length(headers: &[(String, String)]) -> Option<u64> {

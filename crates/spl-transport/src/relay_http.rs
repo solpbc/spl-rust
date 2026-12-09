@@ -264,10 +264,15 @@ where
                     ));
                 }
                 raw.extend_from_slice(&buf[..n]);
-                if let Ok(response) = http::parse_response(&raw)
-                    && response_is_complete(&response, &raw)
-                {
-                    return Ok(response);
+                if let Ok(response) = http::parse_response(&raw) {
+                    if (100..200).contains(&response.status) {
+                        return Err(TransportError::Pairing(
+                            "relay control response malformed".into(),
+                        ));
+                    }
+                    if response_is_complete(&response, &raw) {
+                        return Ok(response);
+                    }
                 }
             }
             Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -277,6 +282,11 @@ where
 
     let response = http::parse_response(&raw)
         .map_err(|_| TransportError::Pairing("relay control response malformed".into()))?;
+    if (100..200).contains(&response.status) {
+        return Err(TransportError::Pairing(
+            "relay control response malformed".into(),
+        ));
+    }
     if response
         .header("transfer-encoding")
         .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
@@ -305,6 +315,9 @@ fn build_request(authority: &str, path_and_query: &str, body: &[u8]) -> Vec<u8> 
 }
 
 fn response_is_complete(response: &HttpResponse, raw: &[u8]) -> bool {
+    if matches!(response.status, 204 | 304) {
+        return true;
+    }
     if response
         .header("transfer-encoding")
         .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
@@ -459,6 +472,89 @@ mod tests {
             .unwrap_err();
             assert!(matches!(error, TransportError::Pairing(_)));
             assert!(!format!("{error:?} {error}").contains("private-control-sentinel"));
+            sender.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bodyless_204_and_304_return_without_eof_and_1xx_fails_closed() {
+        for (status, wire) in [
+            (204u16, &b"HTTP/1.1 204 No Content\r\n\r\n"[..]),
+            (
+                204,
+                &b"HTTP/1.1 204 No Content\r\nContent-Length: 64\r\n\r\n"[..],
+            ),
+            (
+                204,
+                &b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            ),
+            (
+                304,
+                &b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"[..],
+            ),
+            (
+                304,
+                &b"HTTP/1.1 304 Not Modified\r\nContent-Length: 64\r\n\r\n"[..],
+            ),
+            (
+                304,
+                &b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            ),
+        ] {
+            let (client, mut server) = duplex(1024);
+            let sender = tokio::spawn(async move {
+                let mut request = vec![0; build_request("relay.test", "/x", b"{}").len()];
+                server.read_exact(&mut request).await.unwrap();
+                server.write_all(wire).await.unwrap();
+                // Keep the stream open until the client closes it; completion must not wait for EOF.
+                let mut byte = [0];
+                assert_eq!(server.read(&mut byte).await.unwrap(), 0);
+            });
+            let response = Box::pin(control_deadline(
+                Duration::from_millis(40),
+                post_json_over_stream(client, "relay.test", "/x", b"{}"),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(response.status, status);
+            assert!(response.body.is_empty());
+            sender.await.unwrap();
+        }
+
+        for (wire, close_after_write) in [
+            (
+                &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"[..],
+                false,
+            ),
+            (
+                &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"[..],
+                true,
+            ),
+            (
+                &b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n"[..],
+                false,
+            ),
+        ] {
+            let (client, mut server) = duplex(1024);
+            let sender = tokio::spawn(async move {
+                let mut request = vec![0; build_request("relay.test", "/x", b"{}").len()];
+                server.read_exact(&mut request).await.unwrap();
+                let _ = server.write_all(wire).await;
+                if !close_after_write {
+                    let mut byte = [0];
+                    let _ = server.read(&mut byte).await;
+                }
+            });
+            let error = Box::pin(control_deadline(
+                Duration::from_millis(40),
+                post_json_over_stream(client, "relay.test", "/x", b"{}"),
+            ))
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, TransportError::Pairing(_)),
+                "expected Pairing error for 1xx (close_after_write={close_after_write}), got {error:?}"
+            );
             sender.await.unwrap();
         }
     }

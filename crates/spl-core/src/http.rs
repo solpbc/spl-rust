@@ -306,6 +306,12 @@ pub(crate) fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> 
         .position(|window| window == needle)
 }
 
+/// Whether an HTTP response with this status code can carry a message body
+/// (RFC 9112 section 6.3). Statuses `1xx`, `204`, and `304` are always bodyless.
+pub fn status_permits_body(status: u16) -> bool {
+    !matches!(status, 100..=199 | 204 | 304)
+}
+
 /// Parse a complete HTTP/1.1 response (headers + body) off a PL stream.
 ///
 /// # Errors
@@ -327,7 +333,9 @@ pub fn parse_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
             .map(|(_, v)| v.as_str())
     };
 
-    if header_lookup("transfer-encoding")
+    if !status_permits_body(status) {
+        body.clear();
+    } else if header_lookup("transfer-encoding")
         .map(|v| v.eq_ignore_ascii_case("chunked"))
         .unwrap_or(false)
     {
@@ -533,6 +541,33 @@ mod tests {
     fn short_content_length_is_an_error() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhi";
         assert_eq!(parse_response(raw).unwrap_err(), HttpError::TruncatedBody);
+    }
+
+    #[test]
+    fn parse_response_treats_bodyless_statuses_as_empty() {
+        for status in [100u16, 103, 199, 204, 304] {
+            let with_cl =
+                format!("HTTP/1.1 {status} Status\r\nETag: \"v1\"\r\nContent-Length: 64\r\n\r\n");
+            let resp = parse_response(with_cl.as_bytes()).unwrap();
+            assert_eq!(resp.status, status);
+            assert!(resp.body.is_empty(), "status={status} with Content-Length");
+
+            for tail in ["", "5\r\n", "not-a-chunk"] {
+                let with_chunked =
+                    format!("HTTP/1.1 {status} Status\r\nTransfer-Encoding: chunked\r\n\r\n{tail}");
+                let resp = parse_response(with_chunked.as_bytes()).unwrap();
+                assert_eq!(resp.status, status);
+                assert!(
+                    resp.body.is_empty(),
+                    "status={status} chunked tail={tail:?}"
+                );
+            }
+
+            let with_stray = format!("HTTP/1.1 {status} Status\r\n\r\nstray-bytes");
+            let resp = parse_response(with_stray.as_bytes()).unwrap();
+            assert_eq!(resp.status, status);
+            assert!(resp.body.is_empty(), "status={status} stray trailing bytes");
+        }
     }
 
     #[test]

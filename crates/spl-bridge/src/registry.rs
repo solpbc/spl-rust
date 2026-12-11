@@ -455,6 +455,27 @@ mod tests {
         let mut open_frame = [0u8; 16];
         assert_ne!(first_peer.read(&mut open_frame).await.unwrap(), 0);
 
+        let (wrong, _peer) = tokio::io::duplex(1024);
+        let mut other = identity();
+        other.pds = true;
+        assert!(
+            registry
+                .register(
+                    "journal.test".into(),
+                    wrong,
+                    authenticator(),
+                    other,
+                    u64::MAX,
+                    admission_deadline()
+                )
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &first,
+            &registry.lookup("journal.test").await.unwrap()
+        ));
+        assert!(!first.is_retired());
         let (second_carrier, _second_peer) = tokio::io::duplex(1024);
         let second = registry
             .register(

@@ -899,6 +899,42 @@ enum JournalRoute {
     Refused,
 }
 
+// A client need not close its write half after the server finishes.
+// Bound the drain in either direction, never a live subscription.
+async fn splice_pds<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    client: &mut TcpStream,
+    stream: &mut S,
+    flag: &routed::FirstByteFlag,
+    deadline: tokio::time::Instant,
+) -> SpliceEnd {
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = tokio::io::split(stream);
+    let upload = async {
+        let n = tokio::io::copy(&mut from_client, &mut to_server).await?;
+        to_server.shutdown().await?;
+        Ok::<_, io::Error>(n)
+    };
+    let download = async {
+        let n = tokio::io::copy(&mut from_server, &mut to_client).await?;
+        to_client.shutdown().await?;
+        Ok::<_, io::Error>(n)
+    };
+    let exchange = async {
+        tokio::pin!(upload, download);
+        let drain = Duration::from_secs(30);
+        tokio::select! {
+            up=&mut upload=>Ok((up?,tokio::time::timeout(drain,download).await??)),
+            down=&mut download=>{let n=down?;Ok((tokio::time::timeout(drain,upload).await??,n))},
+        }
+    };
+    tokio::pin!(exchange);
+    match tokio::time::timeout_at(deadline, &mut exchange).await {
+        Ok(result) => SpliceEnd::Closed(result),
+        Err(_) if flag.observed() => SpliceEnd::Closed(exchange.await),
+        Err(_) => SpliceEnd::Unanswered,
+    }
+}
+
 /// Splice a client to the journal registered for `hostname`.
 ///
 /// Every journal handle is released before this returns, so a refused client
@@ -914,7 +950,7 @@ async fn route_to_journal(
         BridgeLogEvent::ClientRejectedWithoutJournalRegistration.emit();
         return JournalRoute::Refused;
     };
-    let Ok(_permit) = journal.admit_client() else {
+    let Ok(permit) = journal.admit_client() else {
         return JournalRoute::Refused;
     };
     let Ok(stream) = journal.open_stream().await else {
@@ -950,7 +986,15 @@ async fn route_to_journal(
     }
 
     BridgeLogEvent::ClientRoutedToJournal.emit();
-    match splice_until_answer_or_deadline(client, &mut stream, &flag, route_deadline).await {
+    let result = if permit.is_some() {
+        tokio::select! {
+            result = splice_pds(client,&mut stream,&flag,route_deadline) => result,
+            _ = journal.wait_until_gone() => return JournalRoute::Done,
+        }
+    } else {
+        splice_until_answer_or_deadline(client, &mut stream, &flag, route_deadline).await
+    };
+    match result {
         SpliceEnd::Closed(Ok(_)) => BridgeLogEvent::ClientSpliceClosed.emit(),
         SpliceEnd::Closed(Err(_)) => BridgeLogEvent::ClientSpliceClosedWithIoError.emit(),
         SpliceEnd::Unanswered => {
@@ -1352,6 +1396,33 @@ mod tests {
             journal.open_stream().await,
             Err(registry::RegistryError::Retired)
         ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pds_client_cannot_hold_a_finished_stream_open() -> Result<(), io::Error> {
+        let (mut client, mut server) = tcp_pair().await?;
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let flag = crate::routed::FirstByteFlag::default();
+            let mut stream = crate::routed::FirstByteWitness::new(stream, flag.clone());
+            super::splice_pds(
+                &mut server,
+                &mut stream,
+                &flag,
+                tokio::time::Instant::now() + ROUTED_FIRST_RESPONSE_DEADLINE,
+            )
+            .await
+        });
+        peer.write_all(b"hello").await?;
+        let mut buf = [0; 5];
+        client.read_exact(&mut buf).await?;
+        tokio::time::advance(Duration::from_secs(90)).await;
+        assert!(!task.is_finished());
+        peer.shutdown().await?;
+        assert_eq!(client.read(&mut buf).await?, 0);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(matches!(task.await.unwrap(), super::SpliceEnd::Closed(_)));
         Ok(())
     }
 

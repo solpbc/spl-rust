@@ -318,13 +318,20 @@ impl Default for JwksTimeouts {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 enum BridgePurpose {
     #[default]
-    #[serde(skip)]
     Agent,
-    #[serde(rename = "pds")]
     Pds,
+}
+
+impl<'de> Deserialize<'de> for BridgePurpose {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "pds" => Ok(Self::Pds),
+            _ => Err(serde::de::Error::custom("invalid purpose")),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1608,6 +1615,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pds_registration_cannot_renew_as_an_agent() {
+        let (verifier, pop) = fixture();
+        let now = unix_seconds().unwrap();
+        let mut claims = raw_claims(&pop.verifying_key(), now, now + 600);
+        claims["purpose"] = serde_json::json!("pds");
+        let token = verifier
+            .mint_raw("fixture", &raw_header("fixture"), &claims)
+            .unwrap();
+        let agent = mint_token(&verifier, &pop, now, now + 900);
+        let auth = PopAuthenticator::new(Arc::new(verifier), String::from(BRIDGE_ID));
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let registration = auth.authenticate(&mut server).await.unwrap();
+            let identity = registration.renewal_identity();
+            assert!(identity.pds);
+            auth.renew(&mut server, &identity, now + 600).await
+        });
+        let challenge = send_request(&mut client, token).await.unwrap();
+        write_message(&mut client, &response(&challenge, &pop))
+            .await
+            .unwrap();
+        let renew: Challenge = read_message(&mut client).await.unwrap();
+        write_message(
+            &mut client,
+            &renewal_response(&renew, &pop, agent, HOSTNAME),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(RenewalError::Retryable(PopError::TokenRejected))
+        ));
+    }
+
+    #[tokio::test]
     async fn valid_token_and_matching_proof_succeeds() {
         let (verifier, pop) = fixture();
         let now = unix_seconds().unwrap();
@@ -2701,6 +2743,7 @@ mod tests {
         for wrong in [
             serde_json::json!("agent"),
             serde_json::json!("PDS"),
+            serde_json::json!({"pds":null}),
             serde_json::Value::Null,
         ] {
             claims["purpose"] = wrong;

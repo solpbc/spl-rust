@@ -914,6 +914,9 @@ async fn route_to_journal(
         BridgeLogEvent::ClientRejectedWithoutJournalRegistration.emit();
         return JournalRoute::Refused;
     };
+    let Ok(_permit) = journal.admit_client() else {
+        return JournalRoute::Refused;
+    };
     let Ok(stream) = journal.open_stream().await else {
         BridgeLogEvent::ClientRejectedJournalStreamOpen.emit();
         return JournalRoute::Refused;

@@ -68,6 +68,7 @@ fn real_clock() -> ClockFn {
 /// A verified token claim set used to bind a registration proof to a journal.
 #[derive(Clone)]
 pub struct VerifiedClaims {
+    pds: bool,
     instance_id: String,
     hostname: String,
     expires_at: u64,
@@ -77,6 +78,7 @@ pub struct VerifiedClaims {
 /// Identity attributes that stay fixed for one registered journal generation.
 #[derive(Clone)]
 pub struct RenewalIdentity {
+    pub(crate) pds: bool,
     hostname: String,
     instance_id: String,
     pop_key: VerifyingKey,
@@ -86,6 +88,7 @@ impl RenewalIdentity {
     /// Build the immutable identity bound to one journal registration generation.
     pub fn new(hostname: String, instance_id: String, pop_key: VerifyingKey) -> Self {
         Self {
+            pds: false,
             hostname,
             instance_id,
             pop_key,
@@ -256,6 +259,7 @@ impl AuthenticatedRegistration {
 
     pub(crate) fn renewal_identity(&self) -> RenewalIdentity {
         RenewalIdentity {
+            pds: self.claims.pds,
             hostname: self.hostname.clone(),
             instance_id: self.claims.instance_id.clone(),
             pop_key: self.claims.pop_key,
@@ -314,9 +318,22 @@ impl Default for JwksTimeouts {
     }
 }
 
+#[derive(Default, Deserialize)]
+enum BridgePurpose {
+    #[default]
+    #[serde(skip)]
+    Agent,
+    #[serde(rename = "pds")]
+    Pds,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawClaims {
+    // Agent grants predate the purpose field. Only the signed PDS value
+    // selects the public repository traffic class.
+    #[serde(default)]
+    purpose: BridgePurpose,
     iss: String,
     sub: String,
     aud: String,
@@ -530,6 +547,7 @@ impl PopAuthenticator {
 
         if response.hostname != claims.hostname()
             || claims.hostname() != identity.hostname()
+            || claims.pds != identity.pds
             || claims.instance_id() != identity.instance_id()
             || claims.pop_key() != identity.pop_key()
         {
@@ -1138,6 +1156,7 @@ fn validate_token_claims(
     let public_key: [u8; 32] = public_key.try_into().map_err(|_| PopError::TokenRejected)?;
     let pop_key = VerifyingKey::from_bytes(&public_key).map_err(|_| PopError::TokenRejected)?;
     Ok(VerifiedClaims {
+        pds: matches!(claims.purpose, BridgePurpose::Pds),
         instance_id,
         hostname: claims.hostname,
         expires_at: claims.exp,
@@ -2662,6 +2681,30 @@ mod tests {
                 noncanonical_base64url(segment)
             };
             assert_token_rejected(&verifier, replace_segment(&token, index, malformed)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_signed_pds_purpose_selects_the_repository_class() {
+        let now = 1_700_000_300;
+        let verifier = strict_fixture(now);
+        let pop = SigningKey::from_bytes(&POP_KEY);
+        let mut claims = raw_claims(&pop.verifying_key(), now, now + 600);
+        let sign = |claims: &serde_json::Value| {
+            verifier
+                .mint_raw("twin-2", &raw_header("twin-2"), claims)
+                .unwrap()
+        };
+        assert!(!verifier.verify(&sign(&claims)).await.unwrap().pds);
+        claims["purpose"] = serde_json::json!("pds");
+        assert!(verifier.verify(&sign(&claims)).await.unwrap().pds);
+        for wrong in [
+            serde_json::json!("agent"),
+            serde_json::json!("PDS"),
+            serde_json::Value::Null,
+        ] {
+            claims["purpose"] = wrong;
+            assert_token_rejected(&verifier, sign(&claims)).await;
         }
     }
 

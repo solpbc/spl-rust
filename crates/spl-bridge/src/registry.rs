@@ -33,6 +33,7 @@ struct RegistryInner {
 
 /// One currently or formerly registered journal tunnel connection.
 pub struct RegisteredJournal {
+    public_streams: Option<tokio::sync::Semaphore>,
     dialer: FrameDialer,
     generation: u64,
     identity: RenewalIdentity,
@@ -113,6 +114,7 @@ impl Registry {
         let registered = Arc::new(RegisteredJournal {
             dialer: FrameDialer::new(carrier),
             generation,
+            public_streams: identity.pds.then(|| tokio::sync::Semaphore::new(64)),
             identity,
             current_expiry: AtomicU64::new(expires_at),
         });
@@ -129,6 +131,9 @@ impl Registry {
             }
             let displaced = entries.get(&hostname).cloned();
             if let Some(displaced) = &displaced {
+                if displaced.identity.pds != registered.identity.pds {
+                    return Err(RegistryError::Retired);
+                }
                 displaced.dialer.retire();
             }
             entries.insert(hostname.clone(), Arc::clone(&registered));
@@ -231,6 +236,17 @@ impl Registry {
 }
 
 impl RegisteredJournal {
+    // Hold admission for the entire splice, including stalled handshakes.
+    // Leave the control stream and unrelated agent registrations independent.
+    pub(crate) fn admit_client(
+        &self,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::TryAcquireError> {
+        self.public_streams
+            .as_ref()
+            .map(tokio::sync::Semaphore::try_acquire)
+            .transpose()
+    }
+
     /// Return this registration's monotonically assigned generation.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -275,6 +291,7 @@ impl RegisteredJournal {
         let journal = Arc::new(Self {
             dialer: FrameDialer::new(carrier),
             generation: 0,
+            public_streams: identity.pds.then(|| tokio::sync::Semaphore::new(64)),
             identity,
             current_expiry: AtomicU64::new(expires_at),
         });
@@ -371,6 +388,26 @@ mod tests {
             String::from("instance-test"),
             signing.verifying_key(),
         )
+    }
+
+    #[tokio::test]
+    async fn saturation_is_local_to_one_pds_generation() {
+        let mut pds = identity();
+        pds.pds = true;
+        let (carrier, _peer) = tokio::io::duplex(4096);
+        let (service, _control) = RegisteredJournal::new_for_lease_test(carrier, pds, u64::MAX)
+            .await
+            .unwrap();
+        let (carrier, _other_peer) = tokio::io::duplex(4096);
+        let (agent, _agent_control) =
+            RegisteredJournal::new_for_lease_test(carrier, identity(), u64::MAX)
+                .await
+                .unwrap();
+        let mut permits: Vec<_> = (0..64).map(|_| service.admit_client().unwrap()).collect();
+        assert!(service.admit_client().is_err());
+        assert!(agent.admit_client().unwrap().is_none());
+        permits.pop();
+        assert!(service.admit_client().unwrap().is_some());
     }
 
     async fn assert_peer_stops(peer: &mut tokio::io::DuplexStream) {

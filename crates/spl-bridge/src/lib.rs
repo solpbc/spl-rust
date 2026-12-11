@@ -899,6 +899,32 @@ enum JournalRoute {
     Refused,
 }
 
+const PDS_DRAIN: Duration = Duration::from_secs(30);
+
+// A quiet subscription can wait for bytes indefinitely. Once we have
+// bytes, a stalled destination must not keep a stream slot forever.
+async fn forward_pds(
+    mut source: impl AsyncRead + Unpin,
+    mut destination: impl AsyncWrite + Unpin,
+) -> io::Result<u64> {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut total = 0;
+    loop {
+        let n = source.read(&mut buffer).await?;
+        if n == 0 {
+            tokio::time::timeout(PDS_DRAIN, destination.shutdown()).await??;
+            return Ok(total);
+        }
+        tokio::time::timeout(PDS_DRAIN, async {
+            destination.write_all(&buffer[..n]).await?;
+            destination.flush().await
+        })
+        .await??;
+        total += n as u64;
+    }
+}
+
 // A client need not close its write half after the server finishes.
 // Bound the drain in either direction, never a live subscription.
 async fn splice_pds<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -907,21 +933,13 @@ async fn splice_pds<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     flag: &routed::FirstByteFlag,
     deadline: tokio::time::Instant,
 ) -> SpliceEnd {
-    let (mut from_client, mut to_client) = tokio::io::split(client);
-    let (mut from_server, mut to_server) = tokio::io::split(stream);
-    let upload = async {
-        let n = tokio::io::copy(&mut from_client, &mut to_server).await?;
-        to_server.shutdown().await?;
-        Ok::<_, io::Error>(n)
-    };
-    let download = async {
-        let n = tokio::io::copy(&mut from_server, &mut to_client).await?;
-        to_client.shutdown().await?;
-        Ok::<_, io::Error>(n)
-    };
+    let (from_client, to_client) = tokio::io::split(client);
+    let (from_server, to_server) = tokio::io::split(stream);
+    let upload = forward_pds(from_client, to_server);
+    let download = forward_pds(from_server, to_client);
     let exchange = async {
         tokio::pin!(upload, download);
-        let drain = Duration::from_secs(30);
+        let drain = PDS_DRAIN;
         tokio::select! {
             up=&mut upload=>Ok((up?,tokio::time::timeout(drain,download).await??)),
             down=&mut download=>{let n=down?;Ok((tokio::time::timeout(drain,upload).await??,n))},
@@ -1421,7 +1439,54 @@ mod tests {
         }
         drop(permits);
         assert_idle_response_reset(&registry, &mut hosts[2].1).await?;
+        assert_unread_response_releases_route(&registry, &mut hosts[2].1).await?;
+        assert!(!hosts[2].0.is_retired());
         assert!(hosts[2].0.admit_client().is_ok());
+        Ok(())
+    }
+
+    async fn assert_unread_response_releases_route(
+        registry: &registry::Registry,
+        peer: &mut tokio::io::DuplexStream,
+    ) -> io::Result<()> {
+        use spl_core::frame::{FLAG_CLOSE, FLAG_DATA, FLAG_OPEN, Frame, FrameDecoder};
+        let (_client, mut socket) = tokio::io::duplex(1);
+        let respond = async {
+            let mut bytes = [0; 4096];
+            let mut decoder = FrameDecoder::new();
+            let id = loop {
+                let n = peer.read(&mut bytes).await?;
+                assert_ne!(n, 0);
+                decoder.feed(&bytes[..n]);
+                if let Some(frame) = decoder.next_frame().map_err(io::Error::other)? {
+                    assert_eq!(frame.flags, FLAG_OPEN);
+                    break frame.stream_id;
+                }
+            };
+            for frame in [
+                Frame::new(id, FLAG_DATA, vec![1; 2048]),
+                Frame::new(id, FLAG_CLOSE, vec![]),
+            ] {
+                peer.write_all(&frame.encode().map_err(io::Error::other)?)
+                    .await?;
+            }
+            Ok::<(), io::Error>(())
+        };
+        let now = tokio::time::Instant::now();
+        let route = route_to_journal(
+            &mut socket,
+            registry,
+            "three.test",
+            Ok(vec![1]),
+            now + Duration::from_secs(5),
+        );
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(32), async {
+            tokio::join!(route, respond)
+        })
+        .await?;
+        sent?;
+        assert!(matches!(result, JournalRoute::Done));
+        assert!(now.elapsed() >= PDS_DRAIN);
         Ok(())
     }
 

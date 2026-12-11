@@ -1359,6 +1359,68 @@ mod tests {
         Ok((registry, journal, peer, control))
     }
 
+    #[tokio::test]
+    async fn saturated_public_repositories_still_route_agent_traffic() -> io::Result<()> {
+        let (registry, _agent, mut peer, _control) = registry_with_silent_journal().await?;
+        let mut hosts = Vec::new();
+        for host in ["one.test", "two.test", "three.test"] {
+            let mut identity = pop_auth::RenewalIdentity::new(
+                host.into(),
+                "instance".into(),
+                ed25519_dalek::SigningKey::from_bytes(&[31; 32]).verifying_key(),
+            );
+            identity.pds = true;
+            let (carrier, other) = tokio::io::duplex(64 * 1024);
+            let (journal, control) =
+                registry::RegisteredJournal::new_for_lease_test(carrier, identity, u64::MAX)
+                    .await
+                    .map_err(io::Error::other)?;
+            registry.insert_for_test(host.into(), journal.clone()).await;
+            hosts.push((journal, other, control));
+        }
+        let mut permits = Vec::new();
+        for (journal, _, _) in hosts.iter().take(2) {
+            for _ in 0..64 {
+                permits.push(journal.admit_client().map_err(io::Error::other)?);
+            }
+            assert!(journal.admit_client().is_err());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (mut agent_client, mut server) = tcp_pair().await?;
+        let marker = b"agent-header";
+        assert!(matches!(
+            route_to_journal(
+                &mut server,
+                &registry,
+                "three.test",
+                Ok(marker.to_vec()),
+                deadline
+            )
+            .await,
+            JournalRoute::Refused
+        ));
+        agent_client.write_all(b"authenticated-client").await?;
+        let read_client = async {
+            let mut bytes = Vec::new();
+            loop {
+                if peer.read_buf(&mut bytes).await? == 0 {
+                    return Err(io::Error::other("agent closed"));
+                }
+                if bytes.windows(20).any(|v| v == b"authenticated-client") {
+                    assert!(bytes.windows(marker.len()).any(|v| v == marker));
+                    return Ok(());
+                }
+            }
+        };
+        tokio::select! {
+            _=route_to_journal(&mut server,&registry,UNRESPONSIVE_TEST_HOSTNAME,Ok(marker.to_vec()),deadline)=>return Err(io::Error::other("agent refused")),
+            result=tokio::time::timeout_at(deadline,read_client)=>result??,
+        }
+        permits.pop();
+        assert!(hosts[2].0.admit_client().is_ok());
+        Ok(())
+    }
+
     fn unresponsive_client_task(
         server: TcpStream,
         registry: registry::Registry,

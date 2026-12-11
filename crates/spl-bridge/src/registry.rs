@@ -400,26 +400,6 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn saturation_is_local_to_one_pds_generation() {
-        let mut pds = identity();
-        pds.pds = true;
-        let (carrier, _peer) = tokio::io::duplex(4096);
-        let (service, _control) = RegisteredJournal::new_for_lease_test(carrier, pds, u64::MAX)
-            .await
-            .unwrap();
-        let (carrier, _other_peer) = tokio::io::duplex(4096);
-        let (agent, _agent_control) =
-            RegisteredJournal::new_for_lease_test(carrier, identity(), u64::MAX)
-                .await
-                .unwrap();
-        let mut permits: Vec<_> = (0..64).map(|_| service.admit_client().unwrap()).collect();
-        assert!(service.admit_client().is_err());
-        assert!(agent.admit_client().unwrap().is_none());
-        permits.pop();
-        assert!(service.admit_client().unwrap().is_some());
-    }
-
     async fn assert_peer_stops(peer: &mut tokio::io::DuplexStream) {
         let mut bytes = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes))

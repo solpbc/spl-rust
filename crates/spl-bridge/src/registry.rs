@@ -235,15 +235,25 @@ impl Registry {
     }
 }
 
+// Public hosts share the relay's memory budget. Reserve room for agent
+// traffic even when several independent public registrations fill up.
+static PDS_STREAM_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+
 impl RegisteredJournal {
     // Hold admission for the entire splice, including stalled handshakes.
     // Leave the control stream and unrelated agent registrations independent.
     pub(crate) fn admit_client(
         &self,
-    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::TryAcquireError> {
+    ) -> Result<
+        Option<(
+            tokio::sync::SemaphorePermit<'_>,
+            tokio::sync::SemaphorePermit<'static>,
+        )>,
+        tokio::sync::TryAcquireError,
+    > {
         self.public_streams
             .as_ref()
-            .map(tokio::sync::Semaphore::try_acquire)
+            .map(|local| Ok((local.try_acquire()?, PDS_STREAM_BUDGET.try_acquire()?)))
             .transpose()
     }
 

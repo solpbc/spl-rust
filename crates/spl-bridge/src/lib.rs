@@ -1490,13 +1490,21 @@ mod tests {
         }
         assert!(registry.lookup(name).await.is_none());
         assert!(agent.open_stream().await.is_ok());
+        tokio::time::timeout(Duration::from_secs(2), journal.wait_until_gone()).await?;
+        assert!(peer.write_all(b"closed").await.is_err());
         let mut bytes = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut bytes)).await??;
         let mut decoder = FrameDecoder::new();
         decoder.feed(&bytes);
-        while let Some(frame) = decoder.next_frame().map_err(io::Error::other)? {
-            assert!(frame.stream_id <= 3);
-        }
+        assert_eq!(bytes.len(), size);
+        assert_eq!(
+            decoder
+                .next_frame()
+                .map_err(io::Error::other)?
+                .unwrap()
+                .stream_id,
+            1
+        );
         Ok(())
     }
 

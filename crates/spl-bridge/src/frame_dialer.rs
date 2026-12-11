@@ -113,7 +113,7 @@ type PendingShutdown = Pin<Box<dyn Future<Output = Result<(), DialerError>> + Se
 
 struct ConnectionControl {
     state: watch::Sender<ConnectionState>,
-    stop: watch::Sender<bool>,
+    tasks: tokio::task::JoinSet<()>,
     retired: Arc<AtomicBool>,
 }
 
@@ -178,14 +178,14 @@ impl FrameDialer {
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let (open_tx, open_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(ConnectionState::Live);
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut tasks = tokio::task::JoinSet::new();
         let retired = Arc::new(AtomicBool::new(false));
 
-        tokio::spawn(read_carrier(reader, reader_tx, stop_rx));
-        tokio::spawn(write_carrier(writer, writer_rx, state_tx.clone()));
+        tasks.spawn(read_carrier(reader, reader_tx.clone()));
+        tasks.spawn(write_carrier(writer, writer_rx, reader_tx));
         let control = ConnectionControl {
             state: state_tx,
-            stop: stop_tx,
+            tasks,
             retired: Arc::clone(&retired),
         };
         tokio::spawn(run_connection(
@@ -903,25 +903,13 @@ impl Driver {
     }
 }
 
-async fn read_carrier<R>(
-    mut reader: R,
-    events: mpsc::UnboundedSender<ReaderEvent>,
-    mut stop: watch::Receiver<bool>,
-) where
+async fn read_carrier<R>(mut reader: R, events: mpsc::UnboundedSender<ReaderEvent>)
+where
     R: AsyncRead + Unpin,
 {
     let mut buffer = vec![0u8; RECOMMENDED_CHUNK];
     loop {
-        let result = tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow_and_update() {
-                    break;
-                }
-                continue;
-            }
-            result = reader.read(&mut buffer) => result,
-        };
-        match result {
+        match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => {
                 let _ = events.send(ReaderEvent::Gone);
                 break;
@@ -941,7 +929,7 @@ async fn read_carrier<R>(
 async fn write_carrier<W>(
     mut writer: W,
     mut commands: mpsc::UnboundedReceiver<WriterCommand>,
-    state: watch::Sender<ConnectionState>,
+    events: mpsc::UnboundedSender<ReaderEvent>,
 ) where
     W: AsyncWrite + Unpin,
 {
@@ -955,7 +943,7 @@ async fn write_carrier<W>(
             }
         };
         if !success {
-            state.send_replace(ConnectionState::Gone);
+            let _ = events.send(ReaderEvent::Gone);
             break;
         }
     }
@@ -967,11 +955,10 @@ async fn run_connection(
     open_tx: mpsc::UnboundedSender<OpenFlush>,
     mut reader_events: mpsc::UnboundedReceiver<ReaderEvent>,
     writer: mpsc::UnboundedSender<WriterCommand>,
-    control: ConnectionControl,
+    mut control: ConnectionControl,
     #[cfg(test)] open_pause: Option<OpenPause>,
 ) {
     let mut driver = Driver::new(writer.clone(), Arc::clone(&control.retired));
-    let mut connection = control.state.subscribe();
     let mut running = true;
     while running {
         tokio::select! {
@@ -1056,14 +1043,12 @@ async fn run_connection(
                     running = driver.reset_stream(stream_id, RESET_CANCEL);
                 }
             },
-            changed = connection.changed() => {
-                if changed.is_err() || *connection.borrow_and_update() == ConnectionState::Gone {
-                    running = false;
-                }
-            },
+
         }
     }
-    control.stop.send_replace(true);
+    // A writer may be stuck mid-frame on a carrier the peer has stopped
+    // reading. Release both halves and their pending queues before Gone.
+    control.tasks.shutdown().await;
     driver.finish();
     control.state.send_replace(ConnectionState::Gone);
 }

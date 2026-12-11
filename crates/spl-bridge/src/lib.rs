@@ -902,12 +902,12 @@ enum JournalRoute {
 // A client need not close its write half after the server finishes.
 // Bound the drain in either direction, never a live subscription.
 async fn splice_pds<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    client: &mut TcpStream,
+    client: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     stream: &mut S,
     flag: &routed::FirstByteFlag,
     deadline: tokio::time::Instant,
 ) -> SpliceEnd {
-    let (mut from_client, mut to_client) = client.split();
+    let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_server, mut to_server) = tokio::io::split(stream);
     let upload = async {
         let n = tokio::io::copy(&mut from_client, &mut to_server).await?;
@@ -940,7 +940,7 @@ async fn splice_pds<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 /// Every journal handle is released before this returns, so a refused client
 /// is held without keeping its label's registration alive.
 async fn route_to_journal(
-    client: &mut TcpStream,
+    client: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     registry: &registry::Registry,
     hostname: &str,
     header: Result<Vec<u8>, proxy_protocol::ProxyProtocolError>,
@@ -953,7 +953,7 @@ async fn route_to_journal(
     let Ok(permit) = journal.admit_client() else {
         return JournalRoute::Refused;
     };
-    let Ok(stream) = journal.open_stream().await else {
+    let Ok(mut stream) = journal.open_stream().await else {
         BridgeLogEvent::ClientRejectedJournalStreamOpen.emit();
         return JournalRoute::Refused;
     };
@@ -961,6 +961,9 @@ async fn route_to_journal(
         BridgeLogEvent::ClientRejectedProxyHeaderBuild.emit();
         return JournalRoute::Refused;
     };
+    if permit.is_some() {
+        stream.cancel_unfinished_on_drop();
+    }
     let flag = routed::FirstByteFlag::default();
     let mut stream = routed::FirstByteWitness::new(stream, flag.clone());
     let header_written = tokio::time::timeout_at(route_deadline, async {
@@ -1018,7 +1021,7 @@ enum SpliceEnd {
 ///
 /// Returning drops the splice; the caller closes the client by dropping it.
 async fn splice_until_answer_or_deadline<S>(
-    client: &mut TcpStream,
+    client: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     stream: &mut S,
     flag: &routed::FirstByteFlag,
     deadline: tokio::time::Instant,
@@ -1359,7 +1362,7 @@ mod tests {
         Ok((registry, journal, peer, control))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn saturated_public_repositories_still_route_agent_traffic() -> io::Result<()> {
         let (registry, _agent, mut peer, _control) = registry_with_silent_journal().await?;
         let mut hosts = Vec::new();
@@ -1386,7 +1389,7 @@ mod tests {
             assert!(journal.admit_client().is_err());
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let (mut agent_client, mut server) = tcp_pair().await?;
+        let (mut agent_client, mut server) = tokio::io::duplex(1024);
         let marker = b"agent-header";
         assert!(matches!(
             route_to_journal(
@@ -1416,8 +1419,62 @@ mod tests {
             _=route_to_journal(&mut server,&registry,UNRESPONSIVE_TEST_HOSTNAME,Ok(marker.to_vec()),deadline)=>return Err(io::Error::other("agent refused")),
             result=tokio::time::timeout_at(deadline,read_client)=>result??,
         }
-        permits.pop();
+        drop(permits);
+        assert_idle_response_reset(&registry, &mut hosts[2].1).await?;
         assert!(hosts[2].0.admit_client().is_ok());
+        Ok(())
+    }
+
+    async fn assert_idle_response_reset(
+        registry: &registry::Registry,
+        peer: &mut tokio::io::DuplexStream,
+    ) -> io::Result<()> {
+        // A client half-closes after sending its request. The real dialer
+        // must send a reset after the responding journal stops making progress.
+        use spl_core::frame::{FLAG_CLOSE, FLAG_DATA, FLAG_RESET, Frame, FrameDecoder};
+        let (mut client, mut socket) = tokio::io::duplex(1024);
+        client.shutdown().await?;
+        let marker = b"header";
+        let mut decoder = FrameDecoder::new();
+        let exchange = async {
+            let mut bytes = [0; 4096];
+            let mut closed = false;
+            loop {
+                let n = peer.read(&mut bytes).await?;
+                assert_ne!(n, 0);
+                decoder.feed(&bytes[..n]);
+                while let Some(frame) = decoder.next_frame().map_err(io::Error::other)? {
+                    if frame.flags == FLAG_CLOSE {
+                        closed = true;
+                        peer.write_all(
+                            &Frame::new(frame.stream_id, FLAG_DATA, vec![1])
+                                .encode()
+                                .map_err(io::Error::other)?,
+                        )
+                        .await?;
+                    }
+                    if frame.flags == FLAG_RESET {
+                        assert!(closed);
+                        assert_eq!(frame.stream_id, 3);
+                        return Ok::<(), io::Error>(());
+                    }
+                }
+            }
+        };
+        let routed = route_to_journal(
+            &mut socket,
+            registry,
+            "three.test",
+            Ok(marker.to_vec()),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        );
+        let (route, reset) = tokio::time::timeout(Duration::from_secs(32), async {
+            tokio::join!(routed, exchange)
+        })
+        .await?;
+        assert!(matches!(route, JournalRoute::Done));
+        reset?;
+
         Ok(())
     }
 
@@ -1463,7 +1520,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_pds_client_cannot_hold_a_finished_stream_open() -> Result<(), io::Error> {
-        let (mut client, mut server) = tcp_pair().await?;
+        let (mut client, mut server) = tokio::io::duplex(1024);
         let (mut peer, stream) = tokio::io::duplex(1024);
         let task = tokio::spawn(async move {
             let flag = crate::routed::FirstByteFlag::default();
@@ -1483,8 +1540,15 @@ mod tests {
         assert!(!task.is_finished());
         peer.shutdown().await?;
         assert_eq!(client.read(&mut buf).await?, 0);
-        tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(matches!(task.await.unwrap(), super::SpliceEnd::Closed(_)));
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await?
+                .unwrap(),
+            super::SpliceEnd::Closed(_)
+        ));
         Ok(())
     }
 

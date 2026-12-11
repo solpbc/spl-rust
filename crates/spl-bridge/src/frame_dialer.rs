@@ -103,7 +103,7 @@ pub struct DialerStream {
     pending_flush: Option<PendingFlush>,
     pending_shutdown: Option<PendingShutdown>,
     write_closed: bool,
-    reset_on_drop: bool,
+    cancel_unfinished: bool,
 }
 
 type CreditWait = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -233,7 +233,7 @@ impl FrameDialer {
             pending_flush: None,
             pending_shutdown: None,
             write_closed: false,
-            reset_on_drop: true,
+            cancel_unfinished: false,
         })
     }
 
@@ -285,6 +285,12 @@ impl FrameDialer {
 }
 
 impl DialerStream {
+    // A bounded splice may abandon the read side after sending CLOSE.
+    // Order its reset before any replacement stream opens on this dialer.
+    pub(crate) fn cancel_unfinished_on_drop(&mut self) {
+        self.cancel_unfinished = true;
+    }
+
     /// Return this stream's odd, dialer-owned SPL identifier.
     pub fn id(&self) -> u32 {
         self.stream_id
@@ -447,7 +453,6 @@ impl AsyncWrite for DialerStream {
                     self.pending_shutdown = None;
                     if result.is_ok() {
                         self.write_closed = true;
-                        self.reset_on_drop = false;
                     }
                     Poll::Ready(result.map_err(dialer_io_error))
                 }
@@ -479,7 +484,7 @@ impl AsyncWrite for DialerStream {
 
 impl Drop for DialerStream {
     fn drop(&mut self) {
-        if self.reset_on_drop {
+        if !self.write_closed || (self.cancel_unfinished && self.end.is_none()) {
             let _ = self.commands.send(Command::Reset {
                 stream_id: self.stream_id,
                 reason: RESET_CANCEL,

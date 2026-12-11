@@ -971,9 +971,17 @@ async fn route_to_journal(
     let Ok(permit) = journal.admit_client() else {
         return JournalRoute::Refused;
     };
-    let Ok(mut stream) = journal.open_stream().await else {
-        BridgeLogEvent::ClientRejectedJournalStreamOpen.emit();
-        return JournalRoute::Refused;
+    let mut stream = match journal.open_stream().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            if permit.is_some() && matches!(err, registry::RegistryError::OpenTimedOut) {
+                // OPEN may still be queued on the blocked carrier. Fence
+                // that generation before any admission slot is returned.
+                registry.retire_unresponsive(hostname, &journal).await;
+            }
+            BridgeLogEvent::ClientRejectedJournalStreamOpen.emit();
+            return JournalRoute::Refused;
+        }
     };
     let Ok(header) = header else {
         BridgeLogEvent::ClientRejectedProxyHeaderBuild.emit();
@@ -1380,8 +1388,12 @@ mod tests {
         Ok((registry, journal, peer, control))
     }
 
+    // These two fixtures deliberately exercise the same process-wide budget.
+    static TEST_BUDGET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(start_paused = true)]
     async fn saturated_public_repositories_still_route_agent_traffic() -> io::Result<()> {
+        let _exclusive = TEST_BUDGET.lock().await;
         let (registry, _agent, mut peer, _control) = registry_with_silent_journal().await?;
         let mut hosts = Vec::new();
         for host in ["one.test", "two.test", "three.test"] {
@@ -1442,6 +1454,49 @@ mod tests {
         assert_unread_response_releases_route(&registry, &mut hosts[2].1).await?;
         assert!(!hosts[2].0.is_retired());
         assert!(hosts[2].0.admit_client().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_open_timeout_fences_the_stalled_generation() -> io::Result<()> {
+        use spl_core::frame::{FLAG_OPEN, Frame, FrameDecoder};
+        let _exclusive = TEST_BUDGET.lock().await;
+        let (registry, agent, _peer, _control) = registry_with_silent_journal().await?;
+        let name = "stalled.test";
+        let size = Frame::new(1, FLAG_OPEN, Vec::new())
+            .encode()
+            .map_err(io::Error::other)?
+            .len();
+        let (carrier, mut peer) = tokio::io::duplex(size);
+        let mut identity = pop_auth::RenewalIdentity::new(
+            name.into(),
+            "instance".into(),
+            ed25519_dalek::SigningKey::from_bytes(&[31; 32]).verifying_key(),
+        );
+        identity.pds = true;
+        let (journal, _control) =
+            registry::RegisteredJournal::new_for_lease_test(carrier, identity, u64::MAX)
+                .await
+                .map_err(io::Error::other)?;
+        registry.insert_for_test(name.into(), journal.clone()).await;
+        let (_client, mut socket) = tokio::io::duplex(32);
+        for _ in 0..68 {
+            let end = tokio::time::Instant::now() + Duration::from_secs(5);
+            assert!(matches!(
+                route_to_journal(&mut socket, &registry, name, Ok(vec![1]), end).await,
+                JournalRoute::Refused
+            ));
+            assert!(journal.is_retired());
+        }
+        assert!(registry.lookup(name).await.is_none());
+        assert!(agent.open_stream().await.is_ok());
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut bytes)).await??;
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&bytes);
+        while let Some(frame) = decoder.next_frame().map_err(io::Error::other)? {
+            assert!(frame.stream_id <= 3);
+        }
         Ok(())
     }
 

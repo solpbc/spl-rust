@@ -95,7 +95,11 @@ async fn legacy_rechecks_the_client_and_preserves_upload_and_refusal_alerts() {
             tls.write_all(b"!").await.unwrap();
             tls.flush().await.unwrap();
             let response = read_frames(&mut peer, &mut FrameDecoder::new()).await;
-            assert!(response == [Frame::new(1, FLAG_DATA, b"!".to_vec())]);
+            assert!(
+                response
+                    .iter()
+                    .eq(&[Frame::new(1, FLAG_DATA, b"!".to_vec())])
+            );
             drop(accepted.stop);
             driver.await.unwrap();
             assert!(peer.get_ref().1.tls13_tickets_received() > 0);
@@ -202,6 +206,13 @@ impl ServerCertVerifier for TransportLeaf {
 }
 
 fn device(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, mixed: bool) -> TlsConnector {
+    TlsConnector::from(Arc::new(device_config(groups, mixed)))
+}
+
+fn device_config(
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    mixed: bool,
+) -> ClientConfig {
     let mut provider = default_provider();
     provider.kx_groups = groups;
     let f = fixture();
@@ -217,7 +228,25 @@ fn device(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, mixed: boo
         cfg.alpn_protocols.push(b"h2".to_vec());
     }
     cfg.alpn_protocols.push(b"solstone-spl/2".to_vec());
+    cfg
+}
+
+// A new client may send both shares. Model a prior P-384 negotiation so
+// the first flight carries only that share while still offering hybrid.
+fn retry_device() -> TlsConnector {
+    use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
+    let mut cfg = device_config(vec![kx_group::SECP384R1, kx_group::X25519MLKEM768], false);
+    let cache = Arc::new(ClientSessionMemoryCache::new(1));
+    cache.set_kx_hint("spl.local".try_into().unwrap(), NamedGroup::secp384r1);
+    cfg.resumption = Resumption::store(cache);
     TlsConnector::from(Arc::new(cfg))
+}
+
+fn assert_hybrid(peer: &rustls::ClientConnection) {
+    assert_eq!(
+        peer.negotiated_key_exchange_group().unwrap().name(),
+        NamedGroup::X25519MLKEM768
+    );
 }
 
 #[tokio::test]
@@ -358,29 +387,26 @@ async fn stalled_frame_uses_remaining_handshake_budget() {
 #[tokio::test]
 async fn hybrid_wins_over_first_classical_share_after_retry() {
     let boot = InnerTls::new().unwrap();
-    let dial = device(vec![kx_group::SECP384R1, kx_group::X25519MLKEM768], false);
-    let (c, s) = duplex(65536);
-    let (selected, ()) = tokio::join!(boot.select(s, || None, deadline()), async {
-        let mut peer = dial
-            .connect("spl.local".try_into().unwrap(), c)
-            .await
-            .unwrap();
-        assert_eq!(
-            peer.get_ref().1.handshake_kind(),
-            Some(HandshakeKind::FullWithHelloRetryRequest)
-        );
-        assert_eq!(
-            peer.get_ref()
-                .1
-                .negotiated_key_exchange_group()
-                .unwrap()
-                .name(),
-            NamedGroup::X25519MLKEM768
-        );
-        peer.write_all(&[0x11; 49]).await.unwrap();
-        peer.flush().await.unwrap();
-    });
-    assert!(matches!(selected, Ok(SelectedTls::Pair(_))));
+    let ordinary = device(vec![kx_group::SECP384R1, kx_group::X25519MLKEM768], false);
+    for (dial, require_retry) in [(ordinary, false), (retry_device(), true)] {
+        let (c, s) = duplex(65536);
+        let (selected, ()) = tokio::join!(boot.select(s, || None, deadline()), async {
+            let mut peer = dial
+                .connect("spl.local".try_into().unwrap(), c)
+                .await
+                .unwrap();
+            if require_retry {
+                assert_eq!(
+                    peer.get_ref().1.handshake_kind(),
+                    Some(HandshakeKind::FullWithHelloRetryRequest)
+                );
+            }
+            assert_hybrid(peer.get_ref().1);
+            peer.write_all(&[0x11; 49]).await.unwrap();
+            peer.flush().await.unwrap();
+        });
+        assert!(matches!(selected, Ok(SelectedTls::Pair(_))));
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -58,7 +58,7 @@ async fn hybrid_retry_and_first_frame_share_one_accept_budget() {
     for (elapsed, host, remaining) in [(4, HOST, 1), (1, SECOND * 2, 1)] {
         for late in [true, false] {
             // A reused rustls client remembers the negotiated group.
-            let dial = device(vec![kx_group::SECP384R1, kx_group::X25519MLKEM768], false);
+            let dial = retry_device();
             let (client, server) = duplex(65536);
             let start = Clock::now();
             advance(SECOND * elapsed).await;
@@ -72,12 +72,17 @@ async fn hybrid_retry_and_first_frame_share_one_accept_budget() {
                 peer.get_ref().1.handshake_kind(),
                 Some(HandshakeKind::FullWithHelloRetryRequest)
             );
+            assert_hybrid(peer.get_ref().1);
             peer.write_all(&[0x11; 49]).await.unwrap();
             peer.flush().await.unwrap();
             if late {
                 advance(SECOND * remaining).await;
             }
-            assert_eq!(matches!(selecting.await, Ok(SelectedTls::Pair(_))), !late);
+            if late {
+                assert!(matches!(selecting.await, Err(HomeError::Tls)));
+            } else {
+                assert!(matches!(selecting.await, Ok(SelectedTls::Pair(_))));
+            }
         }
     }
 }

@@ -130,9 +130,12 @@ fn home_config(fixture: &HomeTlsFixture) -> HomeConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(fixture.ca.clone()).unwrap();
     let verifier: Arc<dyn ClientCertVerifier> =
-        rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
     HomeConfig {
         certificate_chain: fixture.server_chain.clone(),
         private_key: fixture.server_key.clone_key(),

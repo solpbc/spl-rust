@@ -200,9 +200,13 @@ async fn ac1_spawned_binary_sighup_reload_preserves_connections() {
     // Connect with TLS presenting initial cert
     let mut roots = RootCertStore::empty();
     roots.add(ca_der.clone()).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+    let client_config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(client_config));
 
     let stream = TcpStream::connect(client_addr).await.unwrap();

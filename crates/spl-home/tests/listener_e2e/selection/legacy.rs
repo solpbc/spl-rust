@@ -35,9 +35,13 @@ async fn select(f: &Fixture, group: Group, cert: bool) -> (LegacyLeg<DuplexStrea
     } else {
         (
             rustls::server::WebPkiClientVerifier::no_client_auth(),
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         )
     };
     let (client_io, server_io) = duplex(65536);
@@ -154,7 +158,11 @@ async fn migration_only_on_the_original_inner_connection() {
             .unwrap();
         a.write_all(&reply).await.unwrap();
         let response = read_frames(&mut left.peer, &mut FrameDecoder::new()).await;
-        assert!(response == [Frame::new(1, FLAG_DATA, reply.to_vec())]);
+        assert!(
+            response
+                .iter()
+                .eq(&[Frame::new(1, FLAG_DATA, reply.to_vec())])
+        );
         let (received, local) = device
             .accept(&response[0].payload, |label, ctx| {
                 left.peer

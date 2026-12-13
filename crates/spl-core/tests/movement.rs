@@ -96,7 +96,7 @@ fn frozen_replay_checks_every_byte_and_parent() {
             restored
                 .response_for(parent, &original)
                 .and_then(Moved::wire)
-                == Some(response)
+                .is_some_and(|wire| wire == response)
         );
         let mut wrong = original.wire().unwrap();
         wrong[51] ^= 1;

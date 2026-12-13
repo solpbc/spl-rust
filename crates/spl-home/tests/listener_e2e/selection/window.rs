@@ -120,7 +120,7 @@ async fn expect_frames(peer: &mut Peer, expected: &[Frame]) {
         assert!(!more.is_empty());
         received.extend(more);
     }
-    assert!(received == expected);
+    assert!(received.iter().eq(expected));
 }
 
 fn data(id: u32, flags: u8, bytes: &[u8]) -> Frame {

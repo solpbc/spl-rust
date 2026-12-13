@@ -75,9 +75,12 @@ fn config(f: &Fixture, stream_cap: usize) -> HomeConfig {
     let mut roots = RootCertStore::empty();
     roots.add(f.ca.clone()).unwrap();
     let verifier: Arc<dyn ClientCertVerifier> =
-        rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
     HomeConfig {
         certificate_chain: f.server_chain.clone(),
         private_key: f.server_key.clone_key(),

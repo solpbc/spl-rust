@@ -14,11 +14,21 @@
 
 #![forbid(unsafe_code)]
 
+mod admission;
 mod config;
 mod connection;
 mod error;
 mod mux;
 mod pair_window;
+mod selection;
+
+pub use admission::{
+    Acknowledgement, Admission, AuthLeg, Claimed, CommitExchange, Issuance, JournalSigner,
+    MoveExchange, MoveLeg, PairExchange, PairLeg, Persistence, Registration, Reply, VerifiedCommit,
+    Window,
+};
+pub use selection::{InnerTls, SelectedTls};
+pub use spl_core::proof::{Lookup, ProofKind, Refusal as ProofRefusal};
 
 /// Listener mux configuration and protocol-mandated default limits.
 pub use config::{
@@ -26,7 +36,10 @@ pub use config::{
     MAX_STAGED_WRITE_BYTES_PER_STREAM, MuxLimits,
 };
 /// Tokio listener connection and per-stream I/O handles.
-pub use connection::{HomeConnection, HomeStream};
+pub use connection::{
+    HomeConnection, HomeStream, LegacyAdmission, LegacyLeg, LegacyStop, MigrationIdentity,
+    MigrationSource, MigrationStream, PendingMigration,
+};
 /// Error and refusal types returned by the home-side mux.
 pub use error::{ConfigError, HomeError, PairWindowRefusal, Refusal, RefusalClass};
 /// Pure listener-side frame dispatch and stream lifecycle types.

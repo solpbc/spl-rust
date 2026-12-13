@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -21,6 +21,12 @@ use tokio_rustls::TlsAcceptor;
 use crate::{
     CarrierClose, CarrierCounts, HomeConfig, HomeError, MAX_STAGED_WRITE_BYTES_PER_STREAM,
     MuxAcceptor, MuxEvent, MuxLimits, MuxOutput, RefusalCounts, ResetReason, carrier_gaps,
+};
+
+mod legacy;
+pub use legacy::{
+    LegacyAdmission, LegacyLeg, LegacyStop, MigrationIdentity, MigrationSource, MigrationStream,
+    PendingMigration,
 };
 
 const STREAM_LIVE: u8 = 0;
@@ -38,7 +44,7 @@ const REFUSAL_LINGER: Duration = Duration::from_secs(2);
 /// reset can discard the refusal alert before the dialer, or a relay leg
 /// forwarding for it, reads it. So end this side's writes and read until the
 /// dialer hangs up, for at most [`REFUSAL_LINGER`].
-async fn close_after_refusal<S>(mut io: S)
+pub(crate) async fn close_after_refusal<S>(mut io: S)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -58,6 +64,7 @@ where
 /// by answering — which is the thing it stops doing under starvation.
 #[derive(Debug)]
 struct CarrierTally {
+    stopping: AtomicBool,
     started: Instant,
     pings_answered: AtomicU64,
     last_answer_elapsed_ms: AtomicU64,
@@ -68,6 +75,7 @@ struct CarrierTally {
 impl CarrierTally {
     fn new() -> Self {
         Self {
+            stopping: AtomicBool::new(false),
             started: Instant::now(),
             pings_answered: AtomicU64::new(0),
             last_answer_elapsed_ms: AtomicU64::new(0),
@@ -177,6 +185,7 @@ pub struct HomeStream {
 }
 
 enum DriverCommand {
+    Migrate(Box<legacy::Command>),
     Write { stream_id: u32, bytes: Vec<u8> },
     Consumed { stream_id: u32, bytes: usize },
     Close { stream_id: u32 },
@@ -194,6 +203,7 @@ enum StreamSignal {
 }
 
 struct StreamStatus {
+    writable: AtomicBool,
     state: AtomicU8,
     staged_bytes: AtomicUsize,
     write_waker: Mutex<Option<Waker>>,
@@ -202,6 +212,7 @@ struct StreamStatus {
 impl StreamStatus {
     fn new() -> Self {
         Self {
+            writable: AtomicBool::new(true),
             state: AtomicU8::new(STREAM_LIVE),
             staged_bytes: AtomicUsize::new(0),
             write_waker: Mutex::new(None),
@@ -215,6 +226,11 @@ impl StreamStatus {
             if available == 0 {
                 if let Ok(mut slot) = self.write_waker.lock() {
                     *slot = Some(waker.clone());
+                }
+                // Credit can have arrived before registration.
+                staged = self.staged_bytes.load(Ordering::Acquire);
+                if staged < MAX_STAGED_WRITE_BYTES_PER_STREAM {
+                    continue;
                 }
                 return 0;
             }
@@ -320,6 +336,16 @@ impl HomeConnection {
                 return Err(HomeError::Tls);
             }
         };
+        Self::from_tls(tls, limits)
+    }
+
+    pub(crate) fn from_tls<S>(
+        tls: tokio_rustls::server::TlsStream<S>,
+        limits: MuxLimits,
+    ) -> Result<(Self, impl Future<Output = ()> + Send + 'static), HomeError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let acceptor = MuxAcceptor::new(limits)?;
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
@@ -343,6 +369,34 @@ impl HomeConnection {
             },
             driver,
         ))
+    }
+
+    // Register cancellation before the first poll. Dropping a driver inside
+    // a blocked write must still publish a terminal reason and wake streams.
+    pub(crate) fn cancellable<D: Future<Output = ()> + Send + 'static>(
+        &self,
+        driver: D,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> impl Future<Output = ()> + Send + 'static + use<D> {
+        struct Closing(Arc<CarrierTally>);
+        impl Drop for Closing {
+            fn drop(&mut self) {
+                self.0.close(CarrierClose::LocalClose);
+            }
+        }
+        let guard = Closing(self.carrier.clone());
+        async move {
+            let _guard = guard;
+            let mut cancel = cancel;
+            let mut driver = std::pin::pin!(driver);
+            std::future::poll_fn(|cx| {
+                if crate::admission::cancelled(&mut cancel, cx) {
+                    return Poll::Ready(());
+                }
+                driver.as_mut().poll(cx)
+            })
+            .await;
+        }
     }
 
     /// Streams this carrier has refused, by class.
@@ -388,6 +442,7 @@ impl HomeConnection {
     ///
     /// Returns [`HomeError::Closed`] if the carrier driver already stopped.
     pub fn close(&self) -> Result<(), HomeError> {
+        self.carrier.stopping.store(true, Ordering::Release);
         self.commands
             .send(DriverCommand::CloseConnection)
             .map_err(|_| HomeError::Closed)
@@ -413,6 +468,7 @@ impl HomeStream {
         if self.stream_error().is_some() {
             return Err(HomeError::Closed);
         }
+        self.state.writable.store(false, Ordering::Release);
         self.commands
             .send(DriverCommand::Reset {
                 stream_id: self.id,
@@ -545,7 +601,10 @@ impl AsyncWrite for HomeStream {
         }
         let staged = this.state.reserve_staging(bytes.len(), context.waker());
         if staged == 0 {
-            return Poll::Pending;
+            // Closure or reset can race registration of the staging waker.
+            return this
+                .stream_error()
+                .map_or(Poll::Pending, |error| Poll::Ready(Err(error)));
         }
         if this
             .commands
@@ -577,6 +636,7 @@ impl AsyncWrite for HomeStream {
             return Poll::Ready(Err(error));
         }
         if !this.write_shutdown {
+            this.state.writable.store(false, Ordering::Release);
             this.commands
                 .send(DriverCommand::Close { stream_id: this.id })
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "carrier closed"))?;
@@ -588,6 +648,7 @@ impl AsyncWrite for HomeStream {
 
 impl Drop for HomeStream {
     fn drop(&mut self) {
+        self.state.writable.store(false, Ordering::Release);
         if !self.write_shutdown {
             let _ = self
                 .commands
@@ -723,6 +784,16 @@ async fn run_driver<S>(
                             }
                         }
                     }
+                    DriverCommand::Migrate(request) => {
+                        // The two halves are private to this driver. Temporarily
+                        // reunite them for this exact connection's exporter.
+                        let tls = reader.unsplit(writer);
+                        if !request.run(&streams, tls.get_ref().1) {
+                            carrier.close(CarrierClose::AcceptorRefused);
+                            break;
+                        }
+                        (reader, writer) = tokio::io::split(tls);
+                    }
                     DriverCommand::Wake => {}
                     DriverCommand::CloseConnection => {
                         carrier.close(CarrierClose::LocalClose);
@@ -749,10 +820,6 @@ async fn run_driver<S>(
         }
     }
     refusals.publish(acceptor.refusals());
-    for (_, stream) in streams {
-        stream.state.state.store(STREAM_GONE, Ordering::Release);
-        let _ = stream.tx.send(StreamSignal::Gone);
-    }
 }
 
 fn mark_writable_streams(
@@ -786,6 +853,14 @@ fn discard_pending_stream(
 struct DriverStream {
     tx: mpsc::UnboundedSender<StreamSignal>,
     state: Arc<StreamStatus>,
+}
+
+impl Drop for DriverStream {
+    fn drop(&mut self) {
+        self.state.state.store(STREAM_GONE, Ordering::Release);
+        self.state.release_staging(0);
+        let _ = self.tx.send(StreamSignal::Gone);
+    }
 }
 
 #[allow(
@@ -909,6 +984,17 @@ async fn deliver_output<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    // A control response may stall. Revoke migration eligibility and wake
+    // blocked writers as soon as the decoder observes a reset.
+    for event in &output.events {
+        if let MuxEvent::Reset { stream_id, .. } = event
+            && let Some(stream) = streams.get(stream_id)
+        {
+            stream.state.writable.store(false, Ordering::Release);
+            stream.state.state.store(STREAM_RESET, Ordering::Release);
+            stream.state.release_staging(0);
+        }
+    }
     let mut wrote_frame = false;
     // Counted here and not where the acceptor queued them: `frames` is what the
     // writer must send, and encode, write or flush can each still fail. An
@@ -964,7 +1050,9 @@ where
             }
             MuxEvent::Reset { stream_id, .. } => {
                 if let Some(stream) = streams.get(&stream_id) {
+                    // A stream opened in this batch was absent in the prepass.
                     stream.state.state.store(STREAM_RESET, Ordering::Release);
+                    stream.state.release_staging(0);
                     let _ = stream.tx.send(StreamSignal::Reset);
                 }
             }

@@ -360,6 +360,17 @@ impl MuxAcceptor {
         })
     }
 
+    // Restricted pairing needs the phase in which each frame began.
+    // Limit each read so it cannot straddle the next header.
+    pub(crate) fn next_piece(&self) -> (usize, bool) {
+        (
+            self.payload_remaining
+                .or(self.discarded_payload_remaining)
+                .unwrap_or(HEADER_LEN - self.header_buffer.len()),
+            self.decoder_buffered_bytes != 0 || self.discarded_payload_remaining.is_some(),
+        )
+    }
+
     /// Feed carrier bytes into the decoder and process every complete frame.
     ///
     /// # Errors

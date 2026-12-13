@@ -1272,3 +1272,6 @@ async fn a_peer_that_vanishes_without_close_notify_is_a_read_failure_not_an_eof(
     assert_eq!(ended.close, CarrierClose::PeerReadFailed);
     assert!(ended.close.is_abnormal());
 }
+
+#[path = "listener_e2e/selection.rs"]
+mod selection;

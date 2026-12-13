@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+getrandom = { workspace = true }
+rcgen = { workspace = true }
 spl-core = { workspace = true }
 thiserror = { workspace = true }
 rustls = { workspace = true }
@@ -18,6 +20,8 @@ tokio = { workspace = true, features = ["io-util", "rt", "sync", "macros", "time
 tokio-rustls = { workspace = true }
 
 [dev-dependencies]
+aws-lc-rs = "1"
+x509-parser = { version = "0.16", features = ["verify"] }
 spl-transport = { path = "../spl-transport", version = "0.1.0" }
 rcgen = { workspace = true, features = ["x509-parser"] }
 serde_json = { workspace = true }

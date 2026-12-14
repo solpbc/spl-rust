@@ -137,7 +137,7 @@ fn failures_never_return_a_generation() {
         reject(&response[..len]);
     }
     reject(&[response.as_slice(), &[0]].concat());
-    for i in [0, 16, 64, 128] {
+    for i in [0, 16, 64, 97, 128] {
         let mut wrong = response;
         wrong[i] ^= 1;
         reject(&wrong);

@@ -6,6 +6,7 @@
 
 use hkdf::Hkdf;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 use crate::{
     ca::sha256,
@@ -71,7 +72,7 @@ impl Migration {
             || wire[0] != 0x22
             || wire[1..17] != self.jid
             || wire[33..65] != self.cid
-            || wire[97..] != self.device
+            || !bool::from(wire[97..].ct_eq(&self.device))
         {
             return None;
         }

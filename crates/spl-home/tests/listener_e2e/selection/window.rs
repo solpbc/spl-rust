@@ -594,3 +594,62 @@ async fn immediate_peer_need_not_wait_an_extra_turn_after_issuance() {
         assert!(verified.is_ok());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn persistence_owns_the_window_until_storage_returns() {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (window, claim, peer, pending) = ceremony().await;
+    let (exchange, staged, mut peer) = Box::pin(issued(claim, peer, pending)).await;
+    let verified = commit(exchange, &mut peer, &staged.commit).await.unwrap();
+    let (begin, go) = channel();
+    let (signal, waiting) = channel();
+    let (done, closed) = channel();
+    let owner = &window;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            go.recv_timeout(Duration::from_secs(5)).unwrap();
+            signal.send(()).unwrap();
+            owner.close();
+            done.send(()).unwrap();
+        });
+        let ack = verified.persist(|_| {
+            begin.send(()).unwrap();
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                closed.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            );
+            Persistence::Stored
+        });
+        assert!(ack.is_ok());
+        closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    assert!(window.register().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn verified_commit_checks_the_original_deadline_without_an_expiry_task() {
+    for remaining in [Duration::ZERO, Duration::from_millis(1)] {
+        let (window, claim, peer, pending) = ceremony().await;
+        let (exchange, staged, mut peer) = Box::pin(issued(claim, peer, pending)).await;
+        let verified = commit(exchange, &mut peer, &staged.commit).await.unwrap();
+        tokio::time::advance(
+            (window.deadline() - Clock::now())
+                .checked_sub(remaining)
+                .unwrap(),
+        )
+        .await;
+        let mut entered = false;
+        let outcome = verified.persist(|_| {
+            entered = true;
+            Persistence::Stored
+        });
+        assert_eq!(entered, !remaining.is_zero());
+        if entered {
+            assert!(outcome.is_ok());
+        } else {
+            assert!(matches!(outcome, Err(Persistence::NoWrite)));
+        }
+        assert!(window.register().is_none());
+    }
+}

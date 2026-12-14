@@ -915,6 +915,7 @@ enum CombinedWsMode {
     Close(u16),
     UpgradeReject(u16),
     InnerAlert(u8),
+    ForwardRefusal,
     DropAfterInnerRead,
     DropOnceAfterInnerRead(Arc<AtomicBool>),
 }
@@ -1061,6 +1062,7 @@ async fn handle_combined_ws(tcp: TcpStream, state: Arc<CombinedRelayState>) -> i
     match &mode {
         CombinedWsMode::AcceptAny
         | CombinedWsMode::ServeStatus(_, _)
+        | CombinedWsMode::ForwardRefusal
         | CombinedWsMode::InnerAlert(_)
         | CombinedWsMode::DropAfterInnerRead
         | CombinedWsMode::DropOnceAfterInnerRead(_) => {}
@@ -1101,6 +1103,21 @@ async fn handle_combined_ws(tcp: TcpStream, state: Arc<CombinedRelayState>) -> i
     tokio::spawn(async move {
         let _ = pump_ws(ws, relay_side, None).await;
     });
+    if let CombinedWsMode::ForwardRefusal = mode {
+        let mut server_side = server_side;
+        if state.acceptor.accept(&mut server_side).await.is_ok() {
+            return Err(io::Error::other("expected a refused handshake"));
+        }
+        // Keep the opaque relay alive until the peer receives the actual
+        // alert. Dropping the duplex here lets a concurrent upload cancel
+        // the reverse pump with a broken pipe before it forwards the alert.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::copy(&mut server_side, &mut tokio::io::sink()),
+        )
+        .await;
+        return Ok(());
+    }
     if let CombinedWsMode::InnerAlert(description) = mode {
         let mut server_side = server_side;
         let mut header = [0u8; 5];
@@ -2020,7 +2037,8 @@ async fn relay_request_reports_a_home_refusal_as_itself() {
         let (pin, acceptor) = refusing_home_with_pin(error);
         let now = epoch_secs();
         let token = mint_jwt(now, now + 10_000);
-        let relay = spawn_combined_relay(acceptor, CombinedWsMode::AcceptAny, token.clone()).await;
+        let relay =
+            spawn_combined_relay(acceptor, CombinedWsMode::ForwardRefusal, token.clone()).await;
         let mut credential = relay_credential(pin, 9, relay.origin.clone(), token);
         credential.endpoints.clear();
         let client = TransportClient::new_relay_only(credential, None).unwrap();

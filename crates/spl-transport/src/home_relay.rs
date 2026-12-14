@@ -902,7 +902,6 @@ mod tests {
     use futures_util::SinkExt;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::Barrier;
     use std::sync::Mutex;
     use std::task::{Context, Poll};
 
@@ -1434,7 +1433,7 @@ mod tests {
     async fn stop_racing_tunnel_admission_never_leaves_work_unregistered() {
         struct BlockOnDrop {
             entered: Option<tokio::sync::oneshot::Sender<()>>,
-            barrier: Arc<Barrier>,
+            release: std::sync::mpsc::Receiver<()>,
         }
 
         impl Drop for BlockOnDrop {
@@ -1442,7 +1441,8 @@ mod tests {
                 if let Some(sender) = self.entered.take() {
                     let _ = sender.send(());
                 }
-                self.barrier.wait();
+                // An early return or panic drops the sender and releases the worker.
+                let _ = self.release.recv_timeout(Duration::from_secs(10));
             }
         }
 
@@ -1507,37 +1507,49 @@ mod tests {
         .await
         .expect("tunnel admission must be in flight before stop");
 
-        let barrier = Arc::new(Barrier::new(2));
+        let (release, resume) = std::sync::mpsc::channel();
+        let (armed, ready) = tokio::sync::oneshot::channel();
         let (drop_sender, drop_receiver) = tokio::sync::oneshot::channel();
         assert!(client.spawn_tunnel_task({
-            let barrier = barrier.clone();
             async move {
                 let _block = BlockOnDrop {
                     entered: Some(drop_sender),
-                    barrier,
+                    release: resume,
                 };
+                armed.send(()).unwrap();
                 std::future::pending::<()>().await;
             }
         }));
+        // Cancellation before the first poll would drop the sender
+        // without constructing the guard this test needs to hold stop.
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .expect("tracked task did not start")
+            .expect("tracked task ended before arming the drop guard");
         let first_stop = tokio::spawn({
             let client = client.clone();
             async move { client.stop().await }
         });
-        drop_receiver
+        tokio::time::timeout(Duration::from_secs(5), drop_receiver)
             .await
+            .expect("first stop stalled")
             .expect("first stop must reach a tracked task before returning");
-        let second_stop = tokio::spawn({
-            let client = client.clone();
-            async move { client.stop().await }
-        });
-        tokio::task::yield_now().await;
-        assert!(
-            !second_stop.is_finished(),
-            "a concurrent stop must wait for the first stop's tracked work"
-        );
-        barrier.wait();
-        first_stop.await.unwrap();
-        second_stop.await.unwrap();
+        let mut second_stop = std::pin::pin!(client.stop());
+        std::future::poll_fn(|cx| {
+            assert!(
+                second_stop.as_mut().poll(cx).is_pending(),
+                "a concurrent stop must wait for the first stop's tracked work"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first_stop.await.unwrap();
+            second_stop.await;
+        })
+        .await
+        .expect("both stops must finish after release");
         assert!(
             client
                 .inner

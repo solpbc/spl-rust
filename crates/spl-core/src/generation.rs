@@ -5,6 +5,7 @@
 
 use hkdf::Hkdf;
 use sha2::Sha256;
+use zeroize::Zeroize;
 
 pub(crate) fn fields(parts: &[&[u8]]) -> Option<Vec<u8>> {
     let mut result = Vec::new();
@@ -41,5 +42,34 @@ impl Parents {
             dev: expand(&root, &[b"solstone/spl/kdev/v2", jid, id, cid])?,
             mig: expand(&root, &[b"solstone/spl/kmig/v2", jid, id, cid])?,
         })
+    }
+}
+
+impl Zeroize for Parents {
+    fn zeroize(&mut self) {
+        self.dev.zeroize();
+        self.mig.zeroize();
+    }
+}
+
+impl Drop for Parents {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_parent_fields_are_cleared() {
+        assert!(std::mem::needs_drop::<Parents>());
+        let mut parents = Parents {
+            dev: [1; 32],
+            mig: [2; 32],
+        };
+        parents.zeroize();
+        assert!(parents.dev == [0; 32] && parents.mig == [0; 32]);
     }
 }

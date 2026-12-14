@@ -140,6 +140,20 @@ struct Lease {
     committing: bool,
 }
 
+impl Lease {
+    // The active check and the storage decision are one critical section.
+    // On unwind, Drop takes even a poisoned lock and erases the window.
+    fn persist(mut self, write: impl FnOnce() -> Persistence) -> Persistence {
+        self.committing = true;
+        let result = self
+            .inner
+            .active(|_| Some(write()))
+            .unwrap_or(Persistence::NoWrite);
+        self.committing = result != Persistence::NoWrite;
+        result
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.committing {
@@ -263,6 +277,31 @@ mod tests {
             drop(parked);
             drop(transcript);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_callback_releases_the_secret_even_if_the_lock_is_poisoned()
+    -> Result<(), &'static str> {
+        let window = Window::open(Version::Relay, [1; 16], Secret::new([2; 32]));
+        let witness = window
+            .0
+            .active(|open| Some(Arc::downgrade(&open.secret)))
+            .ok_or("open")?;
+        let lease = window.0.reserve().ok_or("claim")?;
+        let mut held = false;
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lease.persist(|| {
+                held = matches!(
+                    window.0.state.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                std::panic::resume_unwind(Box::new(()))
+            })
+        }));
+        assert!(interrupted.is_err() && held);
+        assert!(witness.upgrade().is_none());
+        assert!(window.register().is_none());
         Ok(())
     }
 }

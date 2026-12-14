@@ -304,7 +304,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PairExchange<S> {
         })
     }
 
-    /// Decode the accumulated request. Return None only for incomplete input.
+    /// The journal decoder must require one complete POST to
+    /// `/app/network/pair` with no query or surplus bytes. Return `None`
+    /// only for incomplete input.
     ///
     /// # Errors
     /// Reject any other request or surplus bytes. Drop on any failure.
@@ -363,7 +365,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Issuance<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> CommitExchange<S> {
-    /// Decode one exact request and verify its body against this issuance.
+    /// The journal decoder must require one complete POST to
+    /// `/app/network/pair/commit` with no query or surplus bytes. Return
+    /// only its exact binary body for verification against this issuance.
     ///
     /// # Errors
     /// Reject other requests, surplus bytes, invalid proofs and expired claims.
@@ -388,25 +392,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommitExchange<S> {
 
 impl<S> VerifiedCommit<S> {
     /// Call once under the journal admission lock. Release it before sending.
+    /// The window stays locked during the synchronous storage callback.
+    /// Never reenter the window, reacquire admission or do network I/O there.
     ///
     /// # Errors
     /// An expired claim or definite failure returns `NoWrite`. On `Uncertain`
     /// reconcile before admission. An interrupted write is indeterminate.
     pub fn persist(
-        mut self,
+        self,
         persist: impl FnOnce(Parents) -> Persistence,
     ) -> Result<Acknowledgement<S>, Persistence> {
-        self.lease
-            .inner
-            .active(|_| Some(()))
-            .ok_or(Persistence::NoWrite)?;
-        self.lease.committing = true;
-        let result = persist(self.parents);
-        self.lease.committing = result != Persistence::NoWrite;
+        let result = self.lease.persist(|| persist(self.parents));
         if result != Persistence::Stored {
             return Err(result);
         }
-        drop(self.lease);
         Ok(Acknowledgement(self.channel))
     }
 }

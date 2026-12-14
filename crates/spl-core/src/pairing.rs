@@ -13,6 +13,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 type Key = [u8; 32];
 type Id = [u8; 16];
@@ -55,14 +56,14 @@ struct Attempt {
     window: Id,
     secret: Source,
     cb: Key,
-    home_key: Key,
+    home_key: Zeroizing<Key>,
     tag: Key,
 }
 
-fn device(version: Version, secret: &Secret, cb: &Key) -> Option<(Hmac<Sha256>, Key)> {
+fn device(version: Version, secret: &Secret, cb: &Key) -> Option<(Hmac<Sha256>, Zeroizing<Key>)> {
     let root = Hkdf::<Sha256>::new(Some(b"solstone/spl/pair/v2"), &secret.0);
-    let device = expand(&root, &[b"device"])?;
-    let home = expand(&root, &[b"home"])?;
+    let device = Zeroizing::new(expand(&root, &[b"device"])?);
+    let home = Zeroizing::new(expand(&root, &[b"home"])?);
     Some((
         proof::mac(
             &device,

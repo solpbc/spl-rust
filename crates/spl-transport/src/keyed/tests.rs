@@ -88,6 +88,9 @@ async fn call(stream: DuplexStream, limit: Duration) -> Result<HttpResponse, Fai
 }
 
 async fn receive(stream: DuplexStream) -> (TlsStream<DuplexStream>, Auth) {
+    receive_kind(stream, ProofKind::Traffic).await
+}
+async fn receive_kind(stream: DuplexStream, kind: ProofKind) -> (TlsStream<DuplexStream>, Auth) {
     let mut tls = server(true).accept(stream).await.unwrap();
     let (_, session) = tls.get_ref();
     assert_eq!(session.alpn_protocol(), Some(ALPN));
@@ -98,7 +101,7 @@ async fn receive(stream: DuplexStream) -> (TlsStream<DuplexStream>, Auth) {
     let mut wire = [0; 51];
     tls.read_exact(&mut wire).await.unwrap();
     let auth = Auth::decode(&wire, binding).unwrap();
-    assert!(auth.lookup() == (ID, ProofKind::Traffic));
+    assert!(auth.lookup() == (ID, kind));
     (tls, auth)
 }
 fn approve(auth: Auth) -> [u8; 34] {
@@ -302,4 +305,199 @@ async fn incremental_progress_cannot_extend_the_deadline() {
         .unwrap();
     assert!(matches!(result, Err(Failure::Unavailable)));
     closed(&mut tls).await;
+}
+
+async fn send_identity(
+    mut tls: TlsStream<DuplexStream>,
+    auth: Auth,
+    case: &str,
+    signer: &dyn rustls::sign::Signer,
+) -> Result<TlsStream<DuplexStream>, Failure> {
+    use spl_core::movement::identity_input;
+    if case == "revoked" {
+        let tomb = Tombstone::derive(&DEV, &[0; 32]).unwrap();
+        let Ok(Verified::Revoked(reply)) = auth.verify(Lookup::Retired(ID, &tomb)) else {
+            panic!()
+        };
+        tls.write_all(&reply).await.unwrap();
+        tls.flush().await.unwrap();
+        closed(&mut tls).await;
+        return Err(Failure::Revoked(ID));
+    }
+    let mut binding = tls
+        .get_ref()
+        .1
+        .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+        .unwrap();
+    if case == "wrong-binding" {
+        binding[0] ^= 1;
+    }
+    let id = if case == "wrong-id" { [0; 16] } else { ID };
+    let mut sig = signer
+        .sign(&identity_input(&binding, &id).unwrap())
+        .unwrap();
+    if case == "bad-der" {
+        sig[0] = 0;
+    }
+    let mut bytes = approve(auth).to_vec();
+    bytes.push(0x33);
+    bytes.extend(u16::try_from(sig.len()).unwrap().to_be_bytes());
+    bytes.extend(sig);
+    tls.write_all(&bytes).await.unwrap();
+    tls.flush().await.unwrap();
+    if matches!(case, "wrong-binding" | "wrong-id" | "bad-der") {
+        closed(&mut tls).await;
+        return Err(Failure::Unavailable);
+    }
+    Ok(tls)
+}
+
+#[tokio::test]
+async fn wrong_staged_key_never_opens_tls() {
+    let (a, mut b) = duplex(65536);
+    let ca = CertificateParams::default()
+        .self_signed(&KeyPair::generate().unwrap())
+        .unwrap();
+    let key = KeyPair::generate().unwrap();
+    let csr = CertificateParams::default()
+        .serialize_request(&KeyPair::generate().unwrap())
+        .unwrap();
+    let result = move_device(
+        a,
+        Restored {
+            id: ID,
+            migration: &DEV,
+            ca_der: ca.der(),
+        },
+        Operation {
+            id: ID,
+            nonce: &DEV,
+            csr: csr.der(),
+            spki: &key.public_key_der(),
+        },
+        Instant::now() + Duration::from_millis(300),
+    )
+    .await;
+    assert!(matches!(result, Err(Failure::Unavailable)));
+    assert_eq!(b.read(&mut [0; 1]).await.unwrap(), 0);
+}
+
+fn response_leaf(
+    case: &str,
+    device: &KeyPair,
+    ca: &rcgen::Certificate,
+    issuer: &KeyPair,
+    leaf: &rcgen::Certificate,
+) -> CertificateDer<'static> {
+    match case {
+        "spki" => CertificateParams::default()
+            .signed_by(&KeyPair::generate().unwrap(), ca, issuer)
+            .unwrap(),
+        "signature" => CertificateParams::default().self_signed(device).unwrap(),
+        "issuer" => {
+            let mut params = CertificateParams::default();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "Different journal");
+            let different = params.self_signed(issuer).unwrap();
+            CertificateParams::default()
+                .signed_by(device, &different, issuer)
+                .unwrap()
+        }
+        _ => return leaf.der().clone(),
+    }
+    .der()
+    .clone()
+}
+
+#[tokio::test]
+async fn move_identity_precedes_request_and_only_matching_successor_is_returned() {
+    use spl_core::movement::{MoveRequest, Moved};
+    let issuer = KeyPair::generate().unwrap();
+    let ca = CertificateParams::default().self_signed(&issuer).unwrap();
+    let signer = default_provider()
+        .key_provider
+        .load_private_key(PrivatePkcs8KeyDer::from(issuer.serialize_der()).into())
+        .unwrap()
+        .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+        .unwrap();
+    let device = KeyPair::generate().unwrap();
+    let csr = CertificateParams::default()
+        .serialize_request(&device)
+        .unwrap();
+    let leaf = CertificateParams::default()
+        .signed_by(&device, &ca, &issuer)
+        .unwrap();
+    let expected = MoveRequest::encode(&[7; 16], &DEV, csr.der()).unwrap();
+    let operation = MoveRequest::decode(&expected).unwrap();
+    for case in [
+        "wrong-binding",
+        "wrong-id",
+        "bad-der",
+        "revoked",
+        "lost",
+        "op",
+        "spki",
+        "signature",
+        "issuer",
+        "handle",
+        "valid",
+    ] {
+        let (a, b) = duplex(65536);
+        let der = ca.der().clone();
+        let staged = csr.der().to_vec();
+        let spki = device.public_key_der();
+        let client = tokio::spawn(async move {
+            move_device(
+                a,
+                Restored {
+                    id: ID,
+                    migration: &[0; 32],
+                    ca_der: &der,
+                },
+                Operation {
+                    id: [7; 16],
+                    nonce: &DEV,
+                    csr: &staged,
+                    spki: &spki,
+                },
+                Instant::now() + LIMIT,
+            )
+            .await
+        });
+        let (tls, auth) = receive_kind(b, ProofKind::Move).await;
+        let mut tls = match send_identity(tls, auth, case, signer.as_ref()).await {
+            Ok(tls) => tls,
+            Err(expected) => {
+                assert!(client.await.unwrap().err() == Some(expected));
+                continue;
+            }
+        };
+        let mut request = vec![0; expected.len()];
+        tls.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, expected);
+        if case != "lost" {
+            let cert = response_leaf(case, &device, &ca, &issuer, &leaf);
+            let key = if case == "handle" { ID } else { [9; 16] };
+            let mut wire = Moved::issue(&operation, key, [5; 32], &cert)
+                .unwrap()
+                .wire()
+                .unwrap();
+            if case == "op" {
+                wire[1] ^= 1;
+            }
+            tls.write_all(&wire).await.unwrap();
+            tls.flush().await.unwrap();
+            closed(&mut tls).await;
+        }
+        drop(tls);
+        let result = client.await.unwrap();
+        if case == "valid" {
+            assert!(result.is_ok_and(
+                |r| r.response.successor() == [9; 16] && r.cid == ca::sha256(leaf.der())
+            ));
+        } else {
+            assert!(result.err() == Some(Failure::Uncertain), "{case}");
+        }
+    }
 }

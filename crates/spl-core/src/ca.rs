@@ -145,6 +145,20 @@ pub fn extract_spki_der(cert_der: &[u8]) -> Result<Vec<u8>, CaError> {
     Ok(spki.full(cert_der).to_vec())
 }
 
+/// Read the exact SPKI field of a staged PKCS#10 request for comparison
+/// with the issued leaf. Does not establish possession or verify the CSR.
+///
+/// # Errors
+/// Refuses truncated or malformed enclosing sequences or missing fields.
+pub fn csr_spki(csr: &[u8]) -> Result<&[u8], CaError> {
+    let mut pos = expect_element(csr, 0x30)?.content_start;
+    let info = read_element(csr, &mut pos, 0x30)?.content(csr);
+    let mut field = 0;
+    read_element(info, &mut field, 0x02)?;
+    read_element(info, &mut field, 0x30)?;
+    Ok(read_element(info, &mut field, 0x30)?.full(info))
+}
+
 /// True if `spki_der` names EC P-256 in its `AlgorithmIdentifier`.
 ///
 /// This checks only the algorithm and curve OIDs. It does not read the public-key

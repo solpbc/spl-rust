@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 sol pbc
 
-//! SPL/2 traffic over one new inner connection (proto/spl2.md, Transport
+//! SPL/2 traffic and phone move over one new inner connection (proto/spl2.md, Transport
 //! and Device and home proof). A transport certificate cannot authorize HTTP.
 use crate::connection::{RefusalNaming, run_request_over_stream_with_options};
 use rustls::{
@@ -144,6 +144,57 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+mod movement;
+pub use movement::{Operation, Restored, Successor, move_device};
+
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    kind: ProofKind,
+    id: [u8; 16],
+    parent: &[u8; 32],
+    deadline: Instant,
+) -> Result<(tokio_rustls::client::TlsStream<S>, [u8; 32]), Failure> {
+    let failed = || Failure::Unavailable;
+    let mut tls = connector()?
+        .connect(crate::tls::pinned_server_name(), stream)
+        .await
+        .map_err(|_| failed())?;
+    let (_, session) = tls.get_ref();
+    if session.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+        || session.alpn_protocol() != Some(ALPN)
+        || Instant::now() >= deadline
+    {
+        return Err(failed());
+    }
+    let binding = session
+        .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+        .map_err(|_| failed())?;
+    let (pending, auth) = Pending::begin(kind, id, binding, parent).ok_or_else(failed)?;
+    tls.write_all(&auth).await.map_err(|_| failed())?;
+    tls.flush().await.map_err(|_| failed())?;
+    let mut verdict = [0; 34];
+    tls.read_exact(&mut verdict).await.map_err(|_| failed())?;
+    match pending.finish(&verdict) {
+        Outcome::Traffic(found) if kind == ProofKind::Traffic && found == id => {}
+        Outcome::MoveOnly(found) if kind == ProofKind::Move && found == id => {}
+        Outcome::Revoked(found) if found == id => return Err(Failure::Revoked(id)),
+        _ => return Err(failed()),
+    }
+
+    if Instant::now() >= deadline {
+        return Err(failed());
+    }
+    Ok((tls, binding))
+}
+
+fn failure(wrote: &AtomicBool) -> Failure {
+    if wrote.load(Ordering::Acquire) {
+        Failure::Uncertain
+    } else {
+        Failure::Unavailable
+    }
+}
+
 /// Use a fresh direct or relayed stream. The deadline covers TLS through response.
 /// Dropping the future closes the leg. The caller must not infer non-delivery from cancellation.
 ///
@@ -156,44 +207,15 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     deadline: Instant,
 ) -> Result<HttpResponse, Failure> {
     let wrote = AtomicBool::new(false);
-    let failed = || {
-        if wrote.load(Ordering::Acquire) {
-            Failure::Uncertain
-        } else {
-            Failure::Unavailable
-        }
-    };
     let exchange = async {
-        let mut tls = connector()?
-            .connect(crate::tls::pinned_server_name(), stream)
-            .await
-            .map_err(|_| failed())?;
-        let (_, session) = tls.get_ref();
-        if session.protocol_version() != Some(ProtocolVersion::TLSv1_3)
-            || session.alpn_protocol() != Some(ALPN)
-            || Instant::now() >= deadline
-        {
-            return Err(failed());
-        }
-        let binding = session
-            .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
-            .map_err(|_| failed())?;
-        let (pending, auth) = Pending::begin(
+        let (tls, _) = authenticate(
+            stream,
             ProofKind::Traffic,
             generation.id,
-            binding,
             generation.device,
+            deadline,
         )
-        .ok_or_else(failed)?;
-        tls.write_all(&auth).await.map_err(|_| failed())?;
-        tls.flush().await.map_err(|_| failed())?;
-        let mut verdict = [0; 34];
-        tls.read_exact(&mut verdict).await.map_err(|_| failed())?;
-        match pending.finish(&verdict) {
-            Outcome::Traffic(id) if id == generation.id && Instant::now() < deadline => {}
-            Outcome::Revoked(id) if id == generation.id => return Err(Failure::Revoked(id)),
-            _ => return Err(failed()),
-        }
+        .await?;
         run_request_over_stream_with_options(
             tls,
             req.method,
@@ -206,8 +228,17 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
             RefusalNaming::Never,
         )
         .await
-        .map_err(|_| failed())
+        .map_err(|_| failure(&wrote))
     };
+    bounded(exchange, deadline, &wrote).await
+}
+
+async fn bounded<T>(
+    exchange: impl Future<Output = Result<T, Failure>>,
+    deadline: Instant,
+    wrote: &AtomicBool,
+) -> Result<T, Failure> {
+    let failed = || failure(wrote);
     let mut exchange = std::pin::pin!(exchange);
     timeout_at(
         deadline,

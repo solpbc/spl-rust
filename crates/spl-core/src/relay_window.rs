@@ -43,6 +43,14 @@ pub fn derive_rk(s: &[u8; 8]) -> [u8; 16] {
 /// Returns [`JidError`] when the input must be refused; its variants are
 /// diagnostic only.
 pub fn jid_from_spki(spki_der: &[u8]) -> Result<String, JidError> {
+    jid_bytes_from_spki(spki_der).map(|raw| pairlink::uuid_string(&raw))
+}
+
+/// Derive the binary journal identity for SPL/2 from the paired CA.
+///
+/// # Errors
+/// Refuses the same malformed keys as [`jid_from_spki`].
+pub fn jid_bytes_from_spki(spki_der: &[u8]) -> Result<[u8; 16], JidError> {
     let spki = SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|_| JidError::MalformedSpki)?;
     if spki.subject_public_key.as_bytes().is_none() {
         return Err(JidError::MalformedSpki);
@@ -61,7 +69,7 @@ pub fn jid_from_spki(spki_der: &[u8]) -> Result<String, JidError> {
     clippy::expect_used,
     reason = "a validated P-256 public key always has a fixed valid SPKI DER encoding"
 )]
-fn jid_from_public_key(public_key: &p256::PublicKey) -> String {
+fn jid_from_public_key(public_key: &p256::PublicKey) -> [u8; 16] {
     let canonical_der = public_key
         .to_public_key_der()
         .expect("validated P-256 public key encodes as DER");
@@ -72,7 +80,7 @@ fn jid_from_public_key(public_key: &p256::PublicKey) -> String {
     );
     raw[6] = (raw[6] & 0x0f) | 0x80;
     raw[8] = (raw[8] & 0x3f) | 0x80;
-    pairlink::uuid_string(&raw)
+    raw
 }
 
 #[expect(

@@ -23,6 +23,8 @@
 //! raw candidates and coalesces duplicates in first-occurrence order. The CA
 //! fingerprint is the 16-byte SHA-256-of-CA-cert-DER prefix the TLS layer pins.
 
+pub mod v2;
+
 use thiserror::Error;
 
 use crate::DEFAULT_DIRECT_PORT;

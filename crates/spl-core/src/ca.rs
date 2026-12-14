@@ -174,6 +174,16 @@ pub fn is_ec_p256_spki(spki_der: &[u8]) -> bool {
         && curve_oid.full(spki_der) == OID_PRIME256V1
 }
 
+/// Return the DER content of the outer signature algorithm identifier.
+///
+/// # Errors
+/// Returns [`CaError::MalformedDer`] if either sequence is missing.
+pub fn signature_algorithm(cert_der: &[u8]) -> Result<&[u8], CaError> {
+    let mut pos = expect_element(cert_der, 0x30)?.content_start;
+    read_element(cert_der, &mut pos, 0x30)?;
+    Ok(read_element(cert_der, &mut pos, 0x30)?.content(cert_der))
+}
+
 /// Extract the full TBS certificate DER element and certificate signature bytes
 /// from an X.509 certificate DER blob.
 ///

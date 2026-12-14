@@ -89,6 +89,7 @@ pub mod handshake;
 pub mod home_relay;
 pub mod journal_bridge;
 mod journal_bridge_carrier;
+pub mod keyed;
 pub mod observe;
 pub mod pairing;
 pub mod relay;

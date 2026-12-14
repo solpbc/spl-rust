@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 sol pbc
+
+//! SPL/2 traffic over one new inner connection (proto/spl2.md, Transport
+//! and Device and home proof). A transport certificate cannot authorize HTTP.
+use crate::connection::{RefusalNaming, run_request_over_stream_with_options};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error, ProtocolVersion, SignatureScheme,
+    client::{
+        Resumption,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::{
+        aws_lc_rs::{default_provider, kx_group},
+        verify_tls13_signature,
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use spl_core::{
+    ca,
+    http::HttpResponse,
+    proof::{Outcome, Pending, ProofKind},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::{Instant, timeout_at},
+};
+use tokio_rustls::TlsConnector;
+
+const ALPN: &[u8] = b"solstone-spl/2";
+
+#[derive(Debug)]
+struct TransportLeaf;
+
+fn valid_leaf(der: &CertificateDer<'_>) -> bool {
+    use webpki::aws_lc_rs::{ECDSA_P384_SHA256, ECDSA_P384_SHA384, ECDSA_P384_SHA512};
+    let Ok(leaf) = webpki::EndEntityCert::try_from(der) else {
+        return false;
+    };
+    let Ok((tbs, sig)) = ca::extract_tbs_and_signature(der) else {
+        return false;
+    };
+    let Ok(alg) = ca::signature_algorithm(der) else {
+        return false;
+    };
+    leaf.issuer() == leaf.subject()
+        && [ECDSA_P384_SHA256, ECDSA_P384_SHA384, ECDSA_P384_SHA512]
+            .into_iter()
+            .any(|a| {
+                a.signature_alg_id().as_ref() == alg && leaf.verify_signature(a, &tbs, &sig).is_ok()
+            })
+}
+
+impl ServerCertVerifier for TransportLeaf {
+    fn verify_server_cert(
+        &self,
+        end: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if intermediates.is_empty() && valid_leaf(end) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("TLS 1.3 required".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            msg,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP384_SHA384]
+    }
+}
+
+fn connector() -> Result<TlsConnector, Failure> {
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::SECP384R1];
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| Failure::Unavailable)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TransportLeaf))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.resumption = Resumption::disabled();
+    cfg.enable_early_data = false;
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+/// A single approved traffic generation. Never log the handle or parent.
+pub struct Generation<'a> {
+    /// The selected handle.
+    pub id: [u8; 16],
+    /// Device-bound traffic parent for this handle.
+    pub device: &'a [u8; 32],
+}
+
+/// Failure of one leg. Never negotiate a legacy retry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Retain the generation. No application write started.
+    Unavailable,
+    /// Verified for this handle only. Compare with the current generation before retirement.
+    Revoked([u8; 16]),
+    /// The request may have reached the journal.
+    Uncertain,
+}
+
+/// A framed HTTP request that may only be sent after traffic admission.
+pub struct Request<'a> {
+    /// HTTP method.
+    pub method: &'a str,
+    /// Request target.
+    pub path: &'a str,
+    /// Request headers.
+    pub headers: &'a [(String, String)],
+    /// Request body.
+    pub body: &'a [u8],
+}
+
+/// Use a fresh direct or relayed stream. The deadline covers TLS through response.
+/// Dropping the future closes the leg. The caller must not infer non-delivery from cancellation.
+///
+/// # Errors
+/// Returns [`Failure`] without replay on any failed phase.
+pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    generation: Generation<'_>,
+    req: Request<'_>,
+    deadline: Instant,
+) -> Result<HttpResponse, Failure> {
+    let wrote = AtomicBool::new(false);
+    let failed = || {
+        if wrote.load(Ordering::Acquire) {
+            Failure::Uncertain
+        } else {
+            Failure::Unavailable
+        }
+    };
+    let exchange = async {
+        let mut tls = connector()?
+            .connect(crate::tls::pinned_server_name(), stream)
+            .await
+            .map_err(|_| failed())?;
+        let (_, session) = tls.get_ref();
+        if session.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+            || session.alpn_protocol() != Some(ALPN)
+            || Instant::now() >= deadline
+        {
+            return Err(failed());
+        }
+        let binding = session
+            .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+            .map_err(|_| failed())?;
+        let (pending, auth) = Pending::begin(
+            ProofKind::Traffic,
+            generation.id,
+            binding,
+            generation.device,
+        )
+        .ok_or_else(failed)?;
+        tls.write_all(&auth).await.map_err(|_| failed())?;
+        tls.flush().await.map_err(|_| failed())?;
+        let mut verdict = [0; 34];
+        tls.read_exact(&mut verdict).await.map_err(|_| failed())?;
+        match pending.finish(&verdict) {
+            Outcome::Traffic(id) if id == generation.id && Instant::now() < deadline => {}
+            Outcome::Revoked(id) if id == generation.id => return Err(Failure::Revoked(id)),
+            _ => return Err(failed()),
+        }
+        run_request_over_stream_with_options(
+            tls,
+            req.method,
+            req.path,
+            req.headers,
+            req.body,
+            spl_core::mux::MAX_ASSEMBLED_BYTES,
+            None,
+            &wrote,
+            RefusalNaming::Never,
+        )
+        .await
+        .map_err(|_| failed())
+    };
+    let mut exchange = std::pin::pin!(exchange);
+    timeout_at(
+        deadline,
+        std::future::poll_fn(|cx| {
+            if Instant::now() >= deadline {
+                return std::task::Poll::Ready(Err(failed()));
+            }
+            let result = exchange.as_mut().poll(cx);
+            if Instant::now() >= deadline {
+                return std::task::Poll::Ready(Err(failed()));
+            }
+            result
+        }),
+    )
+    .await
+    .map_err(|_| failed())?
+}
+
+#[cfg(test)]
+mod tests;

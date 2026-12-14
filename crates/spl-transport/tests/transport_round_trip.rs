@@ -7091,3 +7091,767 @@ async fn journal_bridge_head_dial_failure_502_writes_zero_body_bytes() {
     );
     dead_handle.shutdown_and_wait().await;
 }
+
+// ============================================================================
+// Shared SPL/1 direct-bridge regression tests over real HomeConnection::accept
+// ============================================================================
+
+struct DirectCountingWriteIo<S> {
+    inner: S,
+    written: Arc<AtomicUsize>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DirectCountingWriteIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DirectCountingWriteIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, bytes) {
+            std::task::Poll::Ready(Ok(count)) => {
+                self.written.fetch_add(count, Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct AcceptedDirectHome {
+    connection: spl_home::HomeConnection,
+    home_written: Arc<AtomicUsize>,
+}
+
+struct DirectHomeServer {
+    port: u16,
+    accepted_carriers: Arc<AtomicUsize>,
+    accepted: mpsc::UnboundedReceiver<AcceptedDirectHome>,
+    task: JoinHandle<()>,
+}
+
+struct DirectHomeFixture {
+    ca_pem: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+    ca_fp_prefix: Vec<u8>,
+    home_config: spl_home::HomeConfig,
+}
+
+fn direct_home_fixture() -> DirectHomeFixture {
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let ca_der = CertificateDer::from(ca.der().to_vec());
+
+    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut server_params = CertificateParams::new(vec!["spl.local".to_owned()]).unwrap();
+    server_params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    let server = server_params.signed_by(&server_key, &ca, &ca_key).unwrap();
+
+    let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut client_params = CertificateParams::new(vec!["direct-bridge-test".to_owned()]).unwrap();
+    client_params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let client = client_params.signed_by(&client_key, &ca, &ca_key).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_der.clone()).unwrap();
+    let verifier: Arc<dyn ClientCertVerifier> =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
+    let home_config = spl_home::HomeConfig {
+        certificate_chain: vec![CertificateDer::from(server.der().to_vec()), ca_der.clone()],
+        private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        client_cert_verifier: verifier,
+        mux_limits: spl_home::MuxLimits::default(),
+    };
+    let ca_fp_prefix = spl_core::ca::sha256(ca_der.as_ref())[..16].to_vec();
+    DirectHomeFixture {
+        ca_pem: ca.pem(),
+        client_cert_pem: client.pem(),
+        client_key_pem: client_key.serialize_pem(),
+        ca_fp_prefix,
+        home_config,
+    }
+}
+
+impl DirectHomeFixture {
+    fn direct_credential(&self, port: u16) -> Credential {
+        Credential {
+            client_key_pem: self.client_key_pem.clone(),
+            client_cert_pem: self.client_cert_pem.clone(),
+            ca_chain_pem: vec![self.ca_pem.clone()],
+            ca_fp_prefix: self.ca_fp_prefix.clone(),
+            instance_id: "12345678-1234-5678-1234-567812345678".into(),
+            home_label: "Home".into(),
+            endpoints: vec![EndpointAddr {
+                host: "127.0.0.1".into(),
+                port,
+            }],
+            home_attestation: None,
+            local_endpoints: None,
+            relay_origin: None,
+            device_token: None,
+            device_token_expires_at: None,
+        }
+    }
+}
+
+impl DirectHomeServer {
+    async fn start(fixture: &DirectHomeFixture) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted_carriers = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = accepted_carriers.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let home_cfg = fixture.home_config.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let _ = tcp.set_nodelay(true);
+                let accepted_conn = accepted_bg.clone();
+                let tx_conn = tx.clone();
+                let home_cfg_conn = home_cfg.clone();
+                tokio::spawn(async move {
+                    let home_written = Arc::new(AtomicUsize::new(0));
+                    let counted = DirectCountingWriteIo {
+                        inner: tcp,
+                        written: home_written.clone(),
+                    };
+                    if let Ok(connection) =
+                        spl_home::HomeConnection::accept(counted, home_cfg_conn).await
+                    {
+                        accepted_conn.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx_conn.send(AcceptedDirectHome {
+                            connection,
+                            home_written,
+                        });
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            accepted_carriers,
+            accepted: rx,
+            task,
+        }
+    }
+
+    async fn next_home(&mut self) -> AcceptedDirectHome {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.accepted.recv())
+            .await
+            .expect("timed out waiting for direct HomeConnection")
+            .expect("direct home server closed")
+    }
+
+    fn abort(self) {
+        self.task.abort();
+    }
+}
+
+async fn read_direct_home_request_head(stream: &mut spl_home::HomeStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("timed out reading request head on direct HomeStream")
+            .unwrap();
+        assert_ne!(n, 0, "stream closed before request head completed");
+        raw.extend_from_slice(&buf[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            return String::from_utf8_lossy(&raw).into_owned();
+        }
+    }
+}
+
+async fn write_direct_home_until_credit_parked(
+    stream: &mut spl_home::HomeStream,
+    client_paused: tokio::sync::oneshot::Receiver<()>,
+    parked: tokio::sync::oneshot::Sender<usize>,
+) -> std::io::Result<()> {
+    let min_replenished = INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM;
+    let chunk = vec![0x42u8; 64 * 1024];
+    let mut total = 0usize;
+    let mut parked = Some(parked);
+    let mut paused = false;
+    tokio::pin!(client_paused);
+    loop {
+        let write = stream.write_all(&chunk);
+        tokio::pin!(write);
+        loop {
+            if parked.is_none() {
+                write.await?;
+                total += chunk.len();
+                break;
+            }
+            if paused && total > min_replenished {
+                tokio::select! {
+                    result = &mut write => {
+                        result?;
+                        total += chunk.len();
+                        break;
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                        if let Some(tx) = parked.take() {
+                            let _ = tx.send(total);
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    result = &mut write => {
+                        result?;
+                        total += chunk.len();
+                        break;
+                    }
+                    res = &mut client_paused, if !paused => {
+                        let _ = res;
+                        paused = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn read_direct_loopback_head_and_body_min(
+    local: &mut tokio::net::TcpStream,
+    min_body_bytes: usize,
+) -> (u16, usize) {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    let head_end = loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), local.read(&mut chunk))
+            .await
+            .expect("timed out reading response head")
+            .unwrap();
+        assert_ne!(n, 0, "loopback closed before response head");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let status = response_status(&buf[..head_end]);
+    let mut body_read = buf.len() - head_end;
+    while body_read < min_body_bytes {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), local.read(&mut chunk))
+            .await
+            .expect("timed out reading initial streaming body")
+            .unwrap();
+        assert_ne!(n, 0, "loopback closed before min body arrived");
+        body_read += n;
+    }
+    (status, body_read)
+}
+
+fn direct_header_values_ci(response: &[u8], name: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(response);
+    let head = text
+        .split_once("\r\n\r\n")
+        .map_or(text.as_ref(), |(head, _)| head);
+    head.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+        .collect()
+}
+
+fn spawn_direct_req(
+    port: u16,
+    method: &'static str,
+    target: impl Into<String>,
+) -> JoinHandle<Vec<u8>> {
+    let target = target.into();
+    tokio::spawn(async move {
+        raw_bridge_request(
+            port,
+            method,
+            &target,
+            Some(loopback_host(port)),
+            None,
+            &[],
+            b"",
+        )
+        .await
+    })
+}
+
+async fn serve_direct_fixed_stream(
+    home: &mut AcceptedDirectHome,
+    min_prev_id: u32,
+    raw_response: &[u8],
+) -> u32 {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        home.connection.accept_stream(),
+    )
+    .await
+    .expect("direct stream accept timed out")
+    .unwrap();
+    let id = stream.id();
+    assert!(id > min_prev_id);
+    let _ = read_direct_home_request_head(&mut stream).await;
+    stream.write_all(raw_response).await.unwrap();
+    stream.shutdown().await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_bridge_direct_reset_at_stalled_credit_releases_home_writer_and_preserves_sibling()
+{
+    let fixture = direct_home_fixture();
+    let mut server = DirectHomeServer::start(&fixture).await;
+    let bridge = start_bridge_with_policy(
+        fixture.direct_credential(server.port),
+        stream_path_bridge_policy(),
+    )
+    .await;
+    let port = bridge.port();
+
+    let mut stalled_client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /stream/stalled HTTP/1.1\r\nHost: {}\r\n\r\n",
+        loopback_host(port),
+    );
+    stalled_client.write_all(req.as_bytes()).await.unwrap();
+    stalled_client.flush().await.unwrap();
+
+    let mut home = server.next_home().await;
+    let mut stream1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        home.connection.accept_stream(),
+    )
+    .await
+    .expect("stream 1 accept timed out")
+    .unwrap();
+    let stalled_id = stream1.id();
+    let head = read_direct_home_request_head(&mut stream1).await;
+    assert!(
+        head.starts_with("GET /stream/stalled HTTP/1.1\r\n"),
+        "{head}"
+    );
+    stream1
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+        .await
+        .unwrap();
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let writer_task = tokio::spawn(async move {
+        write_direct_home_until_credit_parked(&mut stream1, paused_rx, parked_tx).await
+    });
+
+    let (status, body_read) =
+        read_direct_loopback_head_and_body_min(&mut stalled_client, INITIAL_WINDOW / 2).await;
+    assert_eq!(status, 200);
+    assert!(body_read >= INITIAL_WINDOW / 2);
+    let _ = paused_tx.send(());
+
+    let total_written = tokio::time::timeout(std::time::Duration::from_secs(10), parked_rx)
+        .await
+        .expect("direct home writer never parked at zero credit")
+        .unwrap();
+    assert!(
+        total_written > INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM,
+        "expected >= 1 window replenishment before stalling, wrote {total_written}"
+    );
+
+    // Concurrent live sibling proves stream-level credit exhaustion rather than a wedged carrier.
+    let live_sibling_client = spawn_direct_req(port, "GET", "/ok");
+    let live_sibling_id = serve_direct_fixed_stream(
+        &mut home,
+        stalled_id,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    )
+    .await;
+    let sib_resp = tokio::time::timeout(std::time::Duration::from_secs(5), live_sibling_client)
+        .await
+        .expect("concurrent sibling response timed out")
+        .unwrap();
+    assert_eq!(response_status(&sib_resp), 200);
+    assert_eq!(response_body(&sib_resp), "ok");
+    assert!(
+        !writer_task.is_finished(),
+        "stalled direct writer must still be parked before client reset"
+    );
+
+    stalled_client.set_zero_linger().unwrap();
+    drop(stalled_client);
+
+    let writer_err = tokio::time::timeout(std::time::Duration::from_secs(5), writer_task)
+        .await
+        .expect("client abort must release credit-blocked direct home writer promptly")
+        .unwrap()
+        .expect_err("reset home writer must fail");
+    assert_eq!(writer_err.kind(), std::io::ErrorKind::ConnectionReset);
+
+    let follow_client = spawn_direct_req(port, "GET", "/ok");
+    let _follow_id = serve_direct_fixed_stream(
+        &mut home,
+        live_sibling_id,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    )
+    .await;
+    let follow_resp = tokio::time::timeout(std::time::Duration::from_secs(5), follow_client)
+        .await
+        .expect("follow-on response timed out")
+        .unwrap();
+    assert_eq!(response_status(&follow_resp), 200);
+    assert_eq!(response_body(&follow_resp), "ok");
+    assert_eq!(server.accepted_carriers.load(Ordering::SeqCst), 1);
+
+    bridge.shutdown_and_wait().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_bridge_direct_head_and_date_age_preserve_single_carrier() {
+    for prefix in ["/buffered", "/stream"] {
+        let fixture = direct_home_fixture();
+        let mut server = DirectHomeServer::start(&fixture).await;
+        let bridge = start_bridge_with_policy(
+            fixture.direct_credential(server.port),
+            stream_path_bridge_policy(),
+        )
+        .await;
+        let port = bridge.port();
+
+        let head_target = format!("{prefix}/head");
+        let head_client = spawn_direct_req(port, "HEAD", head_target);
+        let mut home = server.next_home().await;
+        let mut s1 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            home.connection.accept_stream(),
+        )
+        .await
+        .expect("HEAD stream accept timed out")
+        .unwrap();
+        let id1 = s1.id();
+        let _ = read_direct_home_request_head(&mut s1).await;
+        s1.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nDate: Mon, 14 Dec 2026 08:00:00 GMT\r\nAge: 12\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        s1.shutdown().await.unwrap();
+        let resp1 = tokio::time::timeout(std::time::Duration::from_secs(5), head_client)
+            .await
+            .expect("HEAD response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp1), 200, "prefix={prefix}");
+        assert_eq!(response_body(&resp1), "");
+        assert_eq!(direct_header_values_ci(&resp1, "content-length"), vec!["7"]);
+        assert_eq!(
+            direct_header_values_ci(&resp1, "date"),
+            vec!["Mon, 14 Dec 2026 08:00:00 GMT"]
+        );
+        assert_eq!(direct_header_values_ci(&resp1, "age"), vec!["12"]);
+
+        let get_target = format!("{prefix}/after");
+        let get_client = spawn_direct_req(port, "GET", get_target);
+        let mut s2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            home.connection.accept_stream(),
+        )
+        .await
+        .expect("follow-on GET accept timed out")
+        .unwrap();
+        assert!(s2.id() > id1);
+        let _ = read_direct_home_request_head(&mut s2).await;
+        s2.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nDate: Mon, 14 Dec 2026 08:00:00 GMT\r\nAge: 12\r\n\r\njournal",
+        )
+        .await
+        .unwrap();
+        s2.shutdown().await.unwrap();
+        let resp2 = tokio::time::timeout(std::time::Duration::from_secs(5), get_client)
+            .await
+            .expect("follow-on GET response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp2), 200);
+        assert_eq!(response_body(&resp2), "journal");
+        assert_eq!(direct_header_values_ci(&resp2, "content-length"), vec!["7"]);
+        assert_eq!(
+            direct_header_values_ci(&resp2, "date"),
+            vec!["Mon, 14 Dec 2026 08:00:00 GMT"]
+        );
+        assert_eq!(direct_header_values_ci(&resp2, "age"), vec!["12"]);
+        assert_eq!(server.accepted_carriers.load(Ordering::SeqCst), 1);
+
+        bridge.shutdown_and_wait().await;
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_bridge_direct_bodyless_statuses_omit_content_length_and_preserve_single_carrier() {
+    for prefix in ["/buffered", "/stream"] {
+        let fixture = direct_home_fixture();
+        let mut server = DirectHomeServer::start(&fixture).await;
+        let bridge = start_bridge_with_policy(
+            fixture.direct_credential(server.port),
+            stream_path_bridge_policy(),
+        )
+        .await;
+        let port = bridge.port();
+
+        let mut home_opt: Option<AcceptedDirectHome> = None;
+        let mut last_id = 0u32;
+
+        for (method, path_suffix, status_line, expected_status) in [
+            ("GET", "s304", "304 Not Modified", 304u16),
+            ("GET", "s204", "204 No Content", 204),
+            ("GET", "s103", "103 Early Hints", 103),
+            ("HEAD", "h304", "304 Not Modified", 304),
+        ] {
+            let target = format!("{prefix}/{path_suffix}");
+            let client = spawn_direct_req(port, method, target);
+            let home = if let Some(h) = home_opt.as_mut() {
+                h
+            } else {
+                home_opt = Some(server.next_home().await);
+                home_opt.as_mut().unwrap()
+            };
+            let mut stream = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                home.connection.accept_stream(),
+            )
+            .await
+            .expect("bodyless stream accept timed out")
+            .unwrap();
+            assert!(stream.id() > last_id);
+            last_id = stream.id();
+            let _ = read_direct_home_request_head(&mut stream).await;
+            let raw = format!("HTTP/1.1 {status_line}\r\nContent-Length: 7\r\n\r\n");
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(5), client)
+                .await
+                .expect("bodyless response timed out")
+                .unwrap();
+            assert_eq!(response_status(&resp), expected_status);
+            assert_eq!(response_body(&resp), "");
+            assert!(direct_header_values_ci(&resp, "content-length").is_empty());
+        }
+
+        let home = home_opt.as_mut().unwrap();
+        let follow_target = format!("{prefix}/after");
+        let follow_client = spawn_direct_req(port, "GET", follow_target);
+        let mut follow = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            home.connection.accept_stream(),
+        )
+        .await
+        .expect("follow-on stream accept timed out")
+        .unwrap();
+        assert!(follow.id() > last_id);
+        let _ = read_direct_home_request_head(&mut follow).await;
+        follow
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\njournal")
+            .await
+            .unwrap();
+        follow.shutdown().await.unwrap();
+        let follow_resp = tokio::time::timeout(std::time::Duration::from_secs(5), follow_client)
+            .await
+            .expect("follow-on response timed out")
+            .unwrap();
+        assert_eq!(response_status(&follow_resp), 200);
+        assert_eq!(response_body(&follow_resp), "journal");
+        assert_eq!(server.accepted_carriers.load(Ordering::SeqCst), 1);
+
+        bridge.shutdown_and_wait().await;
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_bridge_direct_bodyless_stray_bytes_fail_closed_and_preserve_single_carrier() {
+    for prefix in ["/buffered", "/stream"] {
+        let fixture = direct_home_fixture();
+        let mut server = DirectHomeServer::start(&fixture).await;
+        let bridge = start_bridge_with_policy(
+            fixture.direct_credential(server.port),
+            stream_path_bridge_policy(),
+        )
+        .await;
+        let port = bridge.port();
+
+        let stray_target = format!("{prefix}/stray204");
+        let stray_client = spawn_direct_req(port, "GET", stray_target);
+        let mut home = server.next_home().await;
+        let mut s1 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            home.connection.accept_stream(),
+        )
+        .await
+        .expect("stray stream accept timed out")
+        .unwrap();
+        let id1 = s1.id();
+        let _ = read_direct_home_request_head(&mut s1).await;
+        s1.write_all(b"HTTP/1.1 204 No Content\r\n\r\nsmuggled")
+            .await
+            .unwrap();
+        let shutdown = s1.shutdown().await;
+        assert!(
+            shutdown.is_ok()
+                || shutdown
+                    .as_ref()
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset),
+            "unexpected shutdown result on stray 204 stream: {shutdown:?}"
+        );
+        let resp1 = tokio::time::timeout(std::time::Duration::from_secs(5), stray_client)
+            .await
+            .expect("stray 204 response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp1), 502);
+
+        let follow_target = format!("{prefix}/after");
+        let follow_client = spawn_direct_req(port, "GET", follow_target);
+        let mut s2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            home.connection.accept_stream(),
+        )
+        .await
+        .expect("follow-on stream accept timed out")
+        .unwrap();
+        assert!(s2.id() > id1);
+        let _ = read_direct_home_request_head(&mut s2).await;
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\njournal")
+            .await
+            .unwrap();
+        s2.shutdown().await.unwrap();
+        let resp2 = tokio::time::timeout(std::time::Duration::from_secs(5), follow_client)
+            .await
+            .expect("follow-on response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp2), 200);
+        assert_eq!(response_body(&resp2), "journal");
+        assert_eq!(server.accepted_carriers.load(Ordering::SeqCst), 1);
+
+        bridge.shutdown_and_wait().await;
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_bridge_direct_streaming_bodyless_reset_after_head_fails_closed_and_preserves_single_carrier()
+ {
+    let fixture = direct_home_fixture();
+    let mut server = DirectHomeServer::start(&fixture).await;
+    let bridge = start_bridge_with_policy(
+        fixture.direct_credential(server.port),
+        stream_path_bridge_policy(),
+    )
+    .await;
+    let port = bridge.port();
+
+    let warm_client = spawn_direct_req(port, "GET", "/buffered/warm");
+    let mut home = server.next_home().await;
+    let warm_id = serve_direct_fixed_stream(
+        &mut home,
+        0,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm",
+    )
+    .await;
+    let warm_resp = tokio::time::timeout(std::time::Duration::from_secs(5), warm_client)
+        .await
+        .expect("warmup response timed out")
+        .unwrap();
+    assert_eq!(response_status(&warm_resp), 200);
+    assert_eq!(response_body(&warm_resp), "warm");
+
+    let client_304 = spawn_direct_req(port, "GET", "/stream/reset304");
+    let mut stream_304 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        home.connection.accept_stream(),
+    )
+    .await
+    .expect("304 stream accept timed out")
+    .unwrap();
+    let id_304 = stream_304.id();
+    assert!(id_304 > warm_id);
+    let _ = read_direct_home_request_head(&mut stream_304).await;
+
+    let before_bytes = home.home_written.load(Ordering::SeqCst);
+    stream_304
+        .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while home.home_written.load(Ordering::SeqCst) == before_bytes {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("304 response head must reach HomeConnection wire before reset");
+    stream_304
+        .reset(spl_home::ResetReason::InternalError)
+        .unwrap();
+
+    let resp_304 = tokio::time::timeout(std::time::Duration::from_secs(5), client_304)
+        .await
+        .expect("streaming 304+reset response timed out")
+        .unwrap();
+    assert_eq!(response_status(&resp_304), 502);
+
+    let follow_client = spawn_direct_req(port, "GET", "/stream/after");
+    let _follow_id = serve_direct_fixed_stream(
+        &mut home,
+        id_304,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\njournal",
+    )
+    .await;
+    let follow_resp = tokio::time::timeout(std::time::Duration::from_secs(5), follow_client)
+        .await
+        .expect("follow-on response timed out")
+        .unwrap();
+    assert_eq!(response_status(&follow_resp), 200);
+    assert_eq!(response_body(&follow_resp), "journal");
+    assert_eq!(server.accepted_carriers.load(Ordering::SeqCst), 1);
+
+    bridge.shutdown_and_wait().await;
+    server.abort();
+}

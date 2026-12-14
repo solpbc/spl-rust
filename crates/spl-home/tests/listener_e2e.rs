@@ -9,10 +9,11 @@
 
 //! Both-roles-in-one-process, multi-stream listener-side protocol coverage.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -36,13 +37,15 @@ use spl_core::frame::{
 use spl_core::mux::INITIAL_WINDOW;
 use spl_core::pairlink::RelayPairLink;
 use spl_home::{
-    CarrierClose, DEFAULT_DECODER_BUFFER_BYTES, HomeConfig, HomeConnection, MuxLimits, PairSecret,
-    PairWindow, PairWindowConfig, PairWindowRefusal,
+    CarrierClose, DEFAULT_DECODER_BUFFER_BYTES, HomeConfig, HomeConnection, HomeError,
+    MAX_STAGED_WRITE_BYTES_PER_STREAM, MuxLimits, PairSecret, PairWindow, PairWindowConfig,
+    PairWindowRefusal,
 };
 use spl_transport::TransportError;
 use spl_transport::relay_pairing::pair_over_carrier;
 use spl_transport::tls::mtls_config;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 
 struct Fixture {
@@ -1274,6 +1277,429 @@ async fn a_peer_that_vanishes_without_close_notify_is_a_read_failure_not_an_eof(
     let ended = connection.carrier_counts();
     assert_eq!(ended.close, CarrierClose::PeerReadFailed);
     assert!(ended.close.is_abnormal());
+}
+
+struct HeldWrite {
+    entered: Option<oneshot::Sender<()>>,
+    release: oneshot::Receiver<()>,
+}
+
+struct ControlledHomeIo<S> {
+    inner: S,
+    write_gate: Arc<Mutex<Option<HeldWrite>>>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ControlledHomeIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ControlledHomeIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        {
+            let mut held = self.write_gate.lock().unwrap();
+            if let Some(gate) = held.as_mut() {
+                if let Some(entered) = gate.entered.take() {
+                    let _ = entered.send(());
+                }
+                if Pin::new(&mut gate.release).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                held.take();
+            }
+        }
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn read_frames_non_eof<S>(
+    stream: &mut tokio_rustls::client::TlsStream<S>,
+    decoder: &mut FrameDecoder,
+) -> Vec<Frame>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut buffer = [0u8; 4096];
+    let read = stream.read(&mut buffer).await.unwrap();
+    assert_ne!(read, 0, "carrier closed unexpectedly while awaiting frames");
+    decoder.feed(&buffer[..read]);
+    decoder.drain().unwrap()
+}
+
+async fn drain_stream_bytes<S>(
+    dialer: &mut tokio_rustls::client::TlsStream<S>,
+    decoder: &mut FrameDecoder,
+    stream_id: u32,
+    expected: usize,
+) -> usize
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut received = 0usize;
+        while received < expected {
+            for frame in read_frames_non_eof(dialer, decoder).await {
+                if frame.stream_id == stream_id && (frame.flags & FLAG_DATA) != 0 {
+                    received += frame.payload.len();
+                }
+            }
+        }
+        received
+    })
+    .await
+    .expect("expected stream data before timeout")
+}
+
+async fn assert_quiet_stream<S>(dialer: &mut tokio_rustls::client::TlsStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut scratch = [0u8; 64];
+    let probe = tokio::time::timeout(Duration::from_millis(120), dialer.read(&mut scratch)).await;
+    assert!(
+        probe.is_err(),
+        "no further frames may arrive while send credit is zero"
+    );
+}
+
+fn spawn_chunked_writer(
+    mut stream: spl_home::HomeStream,
+    total_bytes: usize,
+) -> tokio::task::JoinHandle<io::Result<()>> {
+    tokio::spawn(async move {
+        let chunk = vec![0x55u8; RECOMMENDED_CHUNK];
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            stream.write_all(&chunk[..n]).await?;
+            remaining -= n;
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn legacy_peer_reset_wakes_credit_blocked_writer_and_preserves_sibling() {
+    let fixture = fixture();
+    let (dialer_io, home_io) = tokio::io::duplex(4 * 1024 * 1024);
+    let home = tokio::spawn(HomeConnection::accept(
+        home_io,
+        config(&fixture, verifier(fixture.ca.clone())),
+    ));
+    let connector = TlsConnector::from(Arc::new(client_config(&fixture)));
+    let mut dialer = connector
+        .connect(ServerName::try_from("spl.local").unwrap(), dialer_io)
+        .await
+        .unwrap();
+    let mut home = home.await.unwrap().unwrap();
+
+    dialer
+        .write_all(&wire(Frame::new(1, FLAG_OPEN, Vec::new())))
+        .await
+        .unwrap();
+    dialer.flush().await.unwrap();
+    let stream1 = tokio::time::timeout(Duration::from_secs(2), home.accept_stream())
+        .await
+        .expect("stream 1 accept timed out")
+        .unwrap();
+    assert_eq!(stream1.id(), 1);
+
+    let writer = spawn_chunked_writer(
+        stream1,
+        INITIAL_WINDOW + RECOMMENDED_CHUNK + MAX_STAGED_WRITE_BYTES_PER_STREAM + 1,
+    );
+    let mut decoder = FrameDecoder::new();
+    let initial = drain_stream_bytes(&mut dialer, &mut decoder, 1, INITIAL_WINDOW).await;
+    assert_eq!(initial, INITIAL_WINDOW);
+    assert_quiet_stream(&mut dialer).await;
+
+    dialer
+        .write_all(&wire(Frame::window(1, RECOMMENDED_CHUNK as u32)))
+        .await
+        .unwrap();
+    dialer.flush().await.unwrap();
+    let replenished = drain_stream_bytes(&mut dialer, &mut decoder, 1, RECOMMENDED_CHUNK).await;
+    assert_eq!(replenished, RECOMMENDED_CHUNK);
+    assert_quiet_stream(&mut dialer).await;
+    assert!(
+        !writer.is_finished(),
+        "writer must remain parked once credit is zero and staging is full"
+    );
+
+    dialer
+        .write_all(&wire(Frame::reset(1, RESET_CANCEL)))
+        .await
+        .unwrap();
+    dialer
+        .write_all(&wire(Frame::new(3, FLAG_OPEN | FLAG_DATA, b"ok".to_vec())))
+        .await
+        .unwrap();
+    dialer.flush().await.unwrap();
+
+    let write_result = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("peer reset must wake credit-blocked writer promptly")
+        .unwrap();
+    let error = write_result.expect_err("reset writer must fail");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+    let mut sibling = tokio::time::timeout(Duration::from_secs(2), home.accept_stream())
+        .await
+        .expect("sibling stream must be accepted on surviving carrier")
+        .unwrap();
+    assert_eq!(sibling.id(), 3);
+    let mut req = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), sibling.read_exact(&mut req))
+        .await
+        .expect("sibling read timed out")
+        .unwrap();
+    assert_eq!(&req, b"ok");
+    sibling.write_all(b"reply").await.unwrap();
+    sibling.shutdown().await.unwrap();
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut reply = Vec::new();
+        let mut saw_close = false;
+        while !saw_close {
+            for frame in read_frames_non_eof(&mut dialer, &mut decoder).await {
+                if frame.stream_id == 3 {
+                    if (frame.flags & FLAG_DATA) != 0 {
+                        reply.extend_from_slice(&frame.payload);
+                    }
+                    if (frame.flags & FLAG_CLOSE) != 0 {
+                        saw_close = true;
+                    }
+                }
+            }
+        }
+        reply
+    })
+    .await
+    .expect("sibling reply timed out");
+    assert_eq!(reply, b"reply");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn legacy_peer_reset_wakes_credit_blocked_writer_before_stalled_pong() {
+    let fixture = fixture();
+    let (dialer_io, raw_home_io) = tokio::io::duplex(4 * 1024 * 1024);
+    let write_gate = Arc::new(Mutex::new(None));
+    let home_io = ControlledHomeIo {
+        inner: raw_home_io,
+        write_gate: write_gate.clone(),
+    };
+    let home = tokio::spawn(HomeConnection::accept_with_driver(
+        home_io,
+        config(&fixture, verifier(fixture.ca.clone())),
+    ));
+    let connector = TlsConnector::from(Arc::new(client_config(&fixture)));
+    let mut dialer = connector
+        .connect(ServerName::try_from("spl.local").unwrap(), dialer_io)
+        .await
+        .unwrap();
+    let (mut home, driver) = home.await.unwrap().unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    dialer
+        .write_all(&wire(Frame::new(1, FLAG_OPEN, Vec::new())))
+        .await
+        .unwrap();
+    dialer.flush().await.unwrap();
+    let stream1 = tokio::time::timeout(Duration::from_secs(2), home.accept_stream())
+        .await
+        .expect("stream 1 accept timed out")
+        .unwrap();
+
+    let writer = spawn_chunked_writer(
+        stream1,
+        INITIAL_WINDOW + MAX_STAGED_WRITE_BYTES_PER_STREAM + 1,
+    );
+    let mut decoder = FrameDecoder::new();
+    let initial = drain_stream_bytes(&mut dialer, &mut decoder, 1, INITIAL_WINDOW).await;
+    assert_eq!(initial, INITIAL_WINDOW);
+    assert_quiet_stream(&mut dialer).await;
+    assert!(
+        !writer.is_finished(),
+        "writer must remain parked at zero credit and full staging"
+    );
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *write_gate.lock().unwrap() = Some(HeldWrite {
+        entered: Some(entered_tx),
+        release: release_rx,
+    });
+
+    let mut coalesced = wire(Frame::control_ping([9u8; 8]));
+    coalesced.extend_from_slice(&wire(Frame::reset(1, RESET_CANCEL)));
+    dialer.write_all(&coalesced).await.unwrap();
+    dialer.flush().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("PONG write must enter the held gate")
+        .unwrap();
+
+    let write_result = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("reset must wake blocked writer while PONG write is stalled")
+        .unwrap();
+    let error = write_result.expect_err("reset writer must fail");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        home.carrier_counts().pings_answered,
+        0,
+        "PONG must still be stalled when the reset wakes the writer"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut saw_pong = false;
+        while !saw_pong {
+            for frame in read_frames_non_eof(&mut dialer, &mut decoder).await {
+                if frame.stream_id == 0 && frame.flags == FLAG_PONG && frame.payload == vec![9u8; 8]
+                {
+                    saw_pong = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("PONG must arrive after releasing the gate");
+
+    home.close().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), driver_task)
+        .await
+        .expect("driver must exit after close")
+        .unwrap();
+    assert!(matches!(
+        home.accept_stream().await,
+        Err(HomeError::PeerGone)
+    ));
+    let ended = home.carrier_counts();
+    assert_eq!(ended.pings_answered, 1);
+    assert_eq!(ended.close, CarrierClose::LocalClose);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn legacy_close_wakes_credit_blocked_writer() {
+    let fixture = fixture();
+    let (dialer_io, home_io) = tokio::io::duplex(4 * 1024 * 1024);
+    let home = tokio::spawn(HomeConnection::accept(
+        home_io,
+        config(&fixture, verifier(fixture.ca.clone())),
+    ));
+    let connector = TlsConnector::from(Arc::new(client_config(&fixture)));
+    let mut dialer = connector
+        .connect(ServerName::try_from("spl.local").unwrap(), dialer_io)
+        .await
+        .unwrap();
+    let mut home = home.await.unwrap().unwrap();
+
+    dialer
+        .write_all(&wire(Frame::new(1, FLAG_OPEN, Vec::new())))
+        .await
+        .unwrap();
+    dialer.flush().await.unwrap();
+    let stream1 = tokio::time::timeout(Duration::from_secs(2), home.accept_stream())
+        .await
+        .expect("stream 1 accept timed out")
+        .unwrap();
+
+    let writer = spawn_chunked_writer(
+        stream1,
+        INITIAL_WINDOW + MAX_STAGED_WRITE_BYTES_PER_STREAM + 1,
+    );
+    let mut decoder = FrameDecoder::new();
+    let initial = drain_stream_bytes(&mut dialer, &mut decoder, 1, INITIAL_WINDOW).await;
+    assert_eq!(initial, INITIAL_WINDOW);
+    assert_quiet_stream(&mut dialer).await;
+    assert!(!writer.is_finished());
+
+    home.close().unwrap();
+
+    let write_result = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("home.close() must wake credit-blocked writer promptly")
+        .unwrap();
+    let error = write_result.expect_err("closed carrier writer must fail");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(matches!(
+        home.accept_stream().await,
+        Err(HomeError::PeerGone)
+    ));
+    assert_eq!(home.carrier_counts().close, CarrierClose::LocalClose);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn legacy_driver_drop_wakes_credit_blocked_writer() {
+    let fixture = fixture();
+    let (dialer_io, home_io) = tokio::io::duplex(4 * 1024 * 1024);
+    let home = tokio::spawn(HomeConnection::accept_with_driver(
+        home_io,
+        config(&fixture, verifier(fixture.ca.clone())),
+    ));
+    let connector = TlsConnector::from(Arc::new(client_config(&fixture)));
+    let mut dialer = connector
+        .connect(ServerName::try_from("spl.local").unwrap(), dialer_io)
+        .await
+        .unwrap();
+    let (mut home, driver) = home.await.unwrap().unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    dialer
+        .write_all(&wire(Frame::new(1, FLAG_OPEN, Vec::new())))
+        .await
+        .unwrap();
+    dialer.flush().await.unwrap();
+    let stream1 = tokio::time::timeout(Duration::from_secs(2), home.accept_stream())
+        .await
+        .expect("stream 1 accept timed out")
+        .unwrap();
+
+    let writer = spawn_chunked_writer(
+        stream1,
+        INITIAL_WINDOW + MAX_STAGED_WRITE_BYTES_PER_STREAM + 1,
+    );
+    let mut decoder = FrameDecoder::new();
+    let initial = drain_stream_bytes(&mut dialer, &mut decoder, 1, INITIAL_WINDOW).await;
+    assert_eq!(initial, INITIAL_WINDOW);
+    assert_quiet_stream(&mut dialer).await;
+    assert!(!writer.is_finished());
+
+    driver_task.abort();
+    let join_err = driver_task
+        .await
+        .expect_err("aborted driver task must return cancellation error");
+    assert!(join_err.is_cancelled());
+
+    let write_result = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("driver drop must wake credit-blocked writer promptly")
+        .unwrap();
+    let error = write_result.expect_err("dropped driver writer must fail");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(matches!(
+        home.accept_stream().await,
+        Err(HomeError::PeerGone)
+    ));
 }
 
 #[path = "listener_e2e/selection.rs"]

@@ -3834,6 +3834,10 @@ mod tests {
         while !a_closed {
             let frame = next_frame(&mut server, &mut decoder).await;
             match frame.stream_id {
+                0 => {
+                    assert_eq!(frame.flags, FLAG_PING);
+                    assert_eq!(frame.payload.len(), spl_core::frame::CONTROL_NONCE_LEN);
+                }
                 1 => {
                     if frame.flags & FLAG_DATA != 0 {
                         data_a += frame.payload.len();
@@ -3902,10 +3906,17 @@ mod tests {
         }
 
         send_frame(&mut server, 1, FLAG_WINDOW, &u32::MAX.to_be_bytes()).await;
-        let reset = tokio::time::timeout(
-            Duration::from_secs(1),
-            next_frame(&mut server, &mut decoder),
-        )
+        let reset = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let frame = next_frame(&mut server, &mut decoder).await;
+                if frame.stream_id == 0 {
+                    assert_eq!(frame.flags, FLAG_PING);
+                    assert_eq!(frame.payload.len(), spl_core::frame::CONTROL_NONCE_LEN);
+                    continue;
+                }
+                break frame;
+            }
+        })
         .await
         .expect("excess send credit should reset the owning stream");
         assert_eq!(reset.stream_id, 1);

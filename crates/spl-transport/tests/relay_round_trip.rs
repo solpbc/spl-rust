@@ -4509,3 +4509,1208 @@ async fn open_carrier_persist_hook_reconstructed_client_does_not_refresh_again()
     assert_eq!(relay.state.refreshes.load(Ordering::SeqCst), 1);
     relay.abort();
 }
+
+// ============================================================================
+// Hosted-relay credit-stall, shutdown, and bodyless-HTTP regression tests
+// ============================================================================
+
+struct CountingWriteIo<S> {
+    inner: S,
+    written: Arc<AtomicUsize>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingWriteIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingWriteIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, bytes) {
+            std::task::Poll::Ready(Ok(count)) => {
+                self.written.fetch_add(count, Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct HomeBridgeFixture {
+    ca_pem: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+    ca_fp_prefix: Vec<u8>,
+    home_config: HomeConfig,
+}
+
+fn home_bridge_fixture() -> HomeBridgeFixture {
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let ca_der = CertificateDer::from(ca.der().to_vec());
+
+    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut server_params = CertificateParams::new(vec!["spl.local".to_owned()]).unwrap();
+    server_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    let server = server_params.signed_by(&server_key, &ca, &ca_key).unwrap();
+
+    let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut client_params = CertificateParams::new(vec!["relay-bridge-test".to_owned()]).unwrap();
+    client_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ClientAuth);
+    let client = client_params.signed_by(&client_key, &ca, &ca_key).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_der.clone()).unwrap();
+    let verifier: Arc<dyn ClientCertVerifier> =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
+    let home_config = HomeConfig {
+        certificate_chain: vec![CertificateDer::from(server.der().to_vec()), ca_der.clone()],
+        private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        client_cert_verifier: verifier,
+        mux_limits: MuxLimits::default(),
+    };
+    let ca_fp_prefix = spl_core::ca::sha256(ca_der.as_ref())[..16].to_vec();
+    HomeBridgeFixture {
+        ca_pem: ca.pem(),
+        client_cert_pem: client.pem(),
+        client_key_pem: client_key.serialize_pem(),
+        ca_fp_prefix,
+        home_config,
+    }
+}
+
+impl HomeBridgeFixture {
+    fn relay_only_credential(&self, relay_origin: String) -> Credential {
+        let now = epoch_secs();
+        let token = mint_jwt(now, now + 10_000);
+        let expires_at = spl_core::jwt::decode_unverified_claims(&token).map(|claims| claims.exp);
+        Credential {
+            client_key_pem: self.client_key_pem.clone(),
+            client_cert_pem: self.client_cert_pem.clone(),
+            ca_chain_pem: vec![self.ca_pem.clone()],
+            ca_fp_prefix: self.ca_fp_prefix.clone(),
+            instance_id: INSTANCE_ID.into(),
+            home_label: "Home".into(),
+            endpoints: Vec::new(),
+            home_attestation: None,
+            local_endpoints: None,
+            relay_origin: Some(relay_origin),
+            device_token: Some(token),
+            device_token_expires_at: expires_at,
+        }
+    }
+}
+
+struct AcceptedRelayedHome {
+    connection: spl_home::HomeConnection,
+    home_written: Arc<AtomicUsize>,
+    client_to_home_bytes: Arc<AtomicUsize>,
+    pump_task: JoinHandle<()>,
+}
+
+struct HomeRelayServer {
+    origin: String,
+    ws_dials: Arc<AtomicUsize>,
+    accepted: tokio::sync::mpsc::UnboundedReceiver<AcceptedRelayedHome>,
+    task: JoinHandle<()>,
+}
+
+impl HomeRelayServer {
+    async fn start(fixture: &HomeBridgeFixture) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let ws_dials = Arc::new(AtomicUsize::new(0));
+        let ws_dials_bg = ws_dials.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let home_cfg = fixture.home_config.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let ws_dials_conn = ws_dials_bg.clone();
+                let tx_conn = tx.clone();
+                let home_cfg_conn = home_cfg.clone();
+                tokio::spawn(async move {
+                    let Ok(ws) = accept_async(tcp).await else {
+                        return;
+                    };
+                    ws_dials_conn.fetch_add(1, Ordering::SeqCst);
+                    let (relay_side, server_side) = tokio::io::duplex(4 * 1024 * 1024);
+                    let client_to_home = Arc::new(AtomicUsize::new(0));
+                    let client_to_home_pump = client_to_home.clone();
+                    let pump_task = tokio::spawn(async move {
+                        let _ = pump_ws_counted(ws, relay_side, client_to_home_pump).await;
+                    });
+                    let home_written = Arc::new(AtomicUsize::new(0));
+                    let counted_home = CountingWriteIo {
+                        inner: server_side,
+                        written: home_written.clone(),
+                    };
+                    if let Ok(connection) =
+                        spl_home::HomeConnection::accept(counted_home, home_cfg_conn).await
+                    {
+                        let _ = tx_conn.send(AcceptedRelayedHome {
+                            connection,
+                            home_written,
+                            client_to_home_bytes: client_to_home,
+                            pump_task,
+                        });
+                    }
+                });
+            }
+        });
+        Self {
+            origin,
+            ws_dials,
+            accepted: rx,
+            task,
+        }
+    }
+
+    async fn next_home(&mut self) -> AcceptedRelayedHome {
+        tokio::time::timeout(Duration::from_secs(5), self.accepted.recv())
+            .await
+            .expect("timed out waiting for relayed HomeConnection")
+            .expect("relay server channel closed")
+    }
+
+    fn abort(self) {
+        self.task.abort();
+    }
+}
+
+async fn pump_ws_counted(
+    ws: WebSocketStream<TcpStream>,
+    relay_side: DuplexStream,
+    client_to_home_bytes: Arc<AtomicUsize>,
+) -> io::Result<()> {
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let (mut relay_read, mut relay_write) = tokio::io::split(relay_side);
+
+    let to_inner = async move {
+        while let Some(message) = ws_stream.next().await {
+            match message.map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "relay websocket receive failed")
+            })? {
+                Message::Binary(bytes) => {
+                    client_to_home_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+                    relay_write.write_all(&bytes).await?;
+                    relay_write.flush().await?;
+                }
+                Message::Close(_) => {
+                    let _ = relay_write.shutdown().await;
+                    return Ok(());
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Text(_) | Message::Frame(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "relay tunnel received non-binary message",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let to_ws = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = relay_read.read(&mut buf).await?;
+            if n == 0 {
+                let _ = ws_sink.close().await;
+                return Ok(());
+            }
+            ws_sink
+                .send(Message::Binary(buf[..n].to_vec().into()))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "relay websocket send failed")
+                })?;
+        }
+    };
+
+    tokio::select! {
+        result = to_inner => result,
+        result = to_ws => result,
+    }
+}
+
+async fn start_streaming_relay_bridge(
+    credential: Credential,
+) -> journal_bridge::JournalBridgeHandle {
+    let client = Arc::new(TransportClient::new_relay_only(credential, None).unwrap());
+    journal_bridge::start(JournalBridgeConfig {
+        opener: Arc::new(TestOpener { client }),
+        bridge_names: neutral_bridge_names(),
+        endpoint_hosts: vec!["127.0.0.1".into()],
+        policy: BridgePolicy {
+            stream_response: Arc::new(|head| head.path().starts_with("/stream")),
+            max_request_body_bytes: 128 * 1024 * 1024,
+            ..BridgePolicy::default()
+        },
+    })
+    .await
+    .unwrap()
+}
+
+async fn read_home_request_head(stream: &mut spl_home::HomeStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("timed out reading request head on HomeStream")
+            .unwrap();
+        assert_ne!(n, 0, "stream closed before request head completed");
+        raw.extend_from_slice(&buf[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            return String::from_utf8_lossy(&raw).into_owned();
+        }
+    }
+}
+
+async fn write_home_until_credit_parked(
+    stream: &mut spl_home::HomeStream,
+    client_paused: tokio::sync::oneshot::Receiver<()>,
+    parked: tokio::sync::oneshot::Sender<usize>,
+) -> io::Result<()> {
+    let min_replenished = INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM;
+    let chunk = vec![0x42u8; 64 * 1024];
+    let mut total = 0usize;
+    let mut parked = Some(parked);
+    let mut paused = false;
+    tokio::pin!(client_paused);
+    loop {
+        let write = stream.write_all(&chunk);
+        tokio::pin!(write);
+        loop {
+            if parked.is_none() {
+                write.await?;
+                total += chunk.len();
+                break;
+            }
+            if paused && total > min_replenished {
+                tokio::select! {
+                    result = &mut write => {
+                        result?;
+                        total += chunk.len();
+                        break;
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(200)) => {
+                        if let Some(tx) = parked.take() {
+                            let _ = tx.send(total);
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    result = &mut write => {
+                        result?;
+                        total += chunk.len();
+                        break;
+                    }
+                    res = &mut client_paused, if !paused => {
+                        let _ = res;
+                        paused = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn read_loopback_head_and_body_min(
+    local: &mut TcpStream,
+    min_body_bytes: usize,
+) -> (u16, usize) {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    let head_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), local.read(&mut chunk))
+            .await
+            .expect("timed out reading response head")
+            .unwrap();
+        assert_ne!(n, 0, "loopback closed before response head");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let status = response_status(&buf[..head_end]);
+    let mut body_read = buf.len() - head_end;
+    while body_read < min_body_bytes {
+        let n = tokio::time::timeout(Duration::from_secs(5), local.read(&mut chunk))
+            .await
+            .expect("timed out reading initial streaming body")
+            .unwrap();
+        assert_ne!(n, 0, "loopback closed before min body arrived");
+        body_read += n;
+    }
+    (status, body_read)
+}
+
+fn response_head_lower(response: &[u8]) -> String {
+    let text = response_text(response);
+    text.split_once("\r\n\r\n")
+        .map_or(text.as_str(), |(head, _)| head)
+        .to_ascii_lowercase()
+}
+
+fn header_values_ci(response: &[u8], name: &str) -> Vec<String> {
+    let target = name.to_ascii_lowercase();
+    let text = response_text(response);
+    let head = text
+        .split_once("\r\n\r\n")
+        .map_or(text.as_str(), |(head, _)| head);
+    head.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(&target)
+                .then(|| v.trim().to_string())
+        })
+        .collect()
+}
+
+fn spawn_relay_req(
+    port: u16,
+    method: &'static str,
+    target: impl Into<String>,
+    cap: &str,
+) -> JoinHandle<Vec<u8>> {
+    let target = target.into();
+    let cap = cap.to_owned();
+    tokio::spawn(
+        async move { raw_bridge_request_with_method(port, method, &target, &cap, b"").await },
+    )
+}
+
+async fn serve_relayed_ok_stream(home: &mut AcceptedRelayedHome, min_prev_id: u32) -> u32 {
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+        .await
+        .expect("ok stream accept timed out")
+        .unwrap();
+    let id = stream.id();
+    assert!(id > min_prev_id);
+    let head = read_home_request_head(&mut stream).await;
+    assert!(head.starts_with("GET /ok HTTP/1.1\r\n"), "{head}");
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_reset_at_stalled_credit_releases_home_writer_and_preserves_sibling() {
+    let fixture = home_bridge_fixture();
+    let mut relay = HomeRelayServer::start(&fixture).await;
+    let bridge =
+        start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+    let port = bridge.port();
+    let cap = capability_from(&bridge);
+
+    let mut stalled_client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "GET /stream/stalled HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\n\r\n",
+        loopback_host(port),
+        cap_cookie(&cap),
+    );
+    stalled_client.write_all(req.as_bytes()).await.unwrap();
+    stalled_client.flush().await.unwrap();
+
+    let mut home = relay.next_home().await;
+    let mut stream1 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+        .await
+        .expect("stream 1 accept timed out")
+        .unwrap();
+    let stalled_id = stream1.id();
+    let head = read_home_request_head(&mut stream1).await;
+    assert!(
+        head.starts_with("GET /stream/stalled HTTP/1.1\r\n"),
+        "{head}"
+    );
+    stream1
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+        .await
+        .unwrap();
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let writer_task = tokio::spawn(async move {
+        write_home_until_credit_parked(&mut stream1, paused_rx, parked_tx).await
+    });
+
+    // Explicitly read >= INITIAL_WINDOW / 2 (512 KiB) so journal_bridge emits >= 1 WINDOW grant
+    // independently of OS loopback TCP buffer sizing, then stop reading.
+    let (status, body_read) =
+        read_loopback_head_and_body_min(&mut stalled_client, INITIAL_WINDOW / 2).await;
+    assert_eq!(status, 200);
+    assert!(body_read >= INITIAL_WINDOW / 2);
+    let _ = paused_tx.send(());
+
+    let total_written = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+        .await
+        .expect("home writer never parked at zero credit")
+        .unwrap();
+    assert!(
+        total_written > INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM,
+        "expected >= 1 window replenishment before stalling, wrote {total_written}"
+    );
+
+    // Prove stream-level credit exhaustion (not a wedged carrier) with a concurrent sibling GET /ok.
+    let live_sibling_client = spawn_relay_req(port, "GET", "/ok", &cap);
+    let live_sibling_id = serve_relayed_ok_stream(&mut home, stalled_id).await;
+    let sib_resp = tokio::time::timeout(Duration::from_secs(5), live_sibling_client)
+        .await
+        .expect("concurrent sibling response timed out")
+        .unwrap();
+    assert_eq!(response_status(&sib_resp), 200);
+    assert_eq!(response_body(&sib_resp), "ok");
+    assert!(
+        !writer_task.is_finished(),
+        "stalled writer must still be parked before client reset"
+    );
+
+    // Force TCP RST on stream 1 so journal_bridge sends FLAG_RESET(RESET_CANCEL) instead of SHUT_WR.
+    stalled_client.set_zero_linger().unwrap();
+    drop(stalled_client);
+
+    let writer_err = tokio::time::timeout(Duration::from_secs(5), writer_task)
+        .await
+        .expect("client abort must release credit-blocked home writer promptly")
+        .unwrap()
+        .expect_err("reset home writer must fail");
+    assert_eq!(
+        writer_err.kind(),
+        io::ErrorKind::ConnectionReset,
+        "expected stream reset (ConnectionReset), not carrier death: {writer_err:?}"
+    );
+
+    // Follow-on GET /ok must traverse the exact same surviving relayed carrier.
+    let follow_on_client = spawn_relay_req(port, "GET", "/ok", &cap);
+    let _follow_id = serve_relayed_ok_stream(&mut home, live_sibling_id).await;
+    let follow_resp = tokio::time::timeout(Duration::from_secs(5), follow_on_client)
+        .await
+        .expect("follow-on response timed out")
+        .unwrap();
+    assert_eq!(response_status(&follow_resp), 200);
+    assert_eq!(response_body(&follow_resp), "ok");
+    assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 1);
+
+    bridge.shutdown_and_wait().await;
+    home.pump_task.abort();
+    relay.abort();
+}
+
+fn spawn_stalled_relay_uploader(
+    port: u16,
+    cap: String,
+    body_len: usize,
+    mut head_read_rx: tokio::sync::oneshot::Receiver<()>,
+    upload_parked_tx: tokio::sync::oneshot::Sender<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /upload HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nContent-Length: {body_len}\r\n\r\n",
+            loopback_host(port),
+            cap_cookie(&cap),
+        );
+        local.write_all(req.as_bytes()).await.unwrap();
+        let chunk = vec![0x33u8; 64 * 1024];
+        let mut remaining = body_len;
+        let mut sent = 0usize;
+        let mut head_read = false;
+        let mut parked = Some(upload_parked_tx);
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            let write = local.write_all(&chunk[..n]);
+            tokio::pin!(write);
+            loop {
+                if parked.is_none() {
+                    if write.await.is_err() {
+                        return;
+                    }
+                    remaining -= n;
+                    sent += n;
+                    break;
+                }
+                if head_read && sent >= INITIAL_WINDOW {
+                    tokio::select! {
+                        res = &mut write => {
+                            if res.is_err() {
+                                return;
+                            }
+                            remaining -= n;
+                            sent += n;
+                            break;
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(200)) => {
+                            if let Some(tx) = parked.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        res = &mut write => {
+                            if res.is_err() {
+                                return;
+                            }
+                            remaining -= n;
+                            sent += n;
+                            break;
+                        }
+                        res = &mut head_read_rx, if !head_read => {
+                            let _ = res;
+                            head_read = true;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn verify_fresh_relayed_tunnel(fixture: &HomeBridgeFixture, relay: &mut HomeRelayServer) {
+    let fresh_bridge =
+        start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+    let fresh_port = fresh_bridge.port();
+    let fresh_cap = capability_from(&fresh_bridge);
+    let fresh_client = spawn_relay_req(fresh_port, "GET", "/ok", &fresh_cap);
+    let mut fresh_home = relay.next_home().await;
+    let mut fresh_stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        fresh_home.connection.accept_stream(),
+    )
+    .await
+    .expect("fresh tunnel accept timed out")
+    .unwrap();
+    let _ = read_home_request_head(&mut fresh_stream).await;
+    fresh_stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+    fresh_stream.shutdown().await.unwrap();
+    let fresh_resp = tokio::time::timeout(Duration::from_secs(5), fresh_client)
+        .await
+        .expect("fresh tunnel response timed out")
+        .unwrap();
+    assert_eq!(response_status(&fresh_resp), 200);
+    assert_eq!(response_body(&fresh_resp), "ok");
+    fresh_bridge.shutdown_and_wait().await;
+    fresh_home.pump_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_shutdown_under_stalled_upload_drains_and_allows_fresh_tunnel() {
+    let fixture = home_bridge_fixture();
+    let mut relay = HomeRelayServer::start(&fixture).await;
+    let bridge =
+        start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+    let port = bridge.port();
+    let cap = capability_from(&bridge);
+
+    let body_len = 64 * 1024 * 1024usize;
+    let (head_read_tx, head_read_rx) = tokio::sync::oneshot::channel();
+    let (upload_parked_tx, upload_parked_rx) = tokio::sync::oneshot::channel();
+    let uploader =
+        spawn_stalled_relay_uploader(port, cap, body_len, head_read_rx, upload_parked_tx);
+
+    let mut home = relay.next_home().await;
+    let mut stream1 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+        .await
+        .expect("upload stream accept timed out")
+        .unwrap();
+    // Read only request headers (< 1 KiB << INITIAL_WINDOW / 2), guaranteeing zero WINDOW grants.
+    let head = read_home_request_head(&mut stream1).await;
+    assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+    let _ = head_read_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(10), upload_parked_rx)
+        .await
+        .expect("local upload write never stalled at zero upload credit")
+        .unwrap();
+    assert!(
+        home.client_to_home_bytes.load(Ordering::SeqCst) >= INITIAL_WINDOW,
+        "expected >= INITIAL_WINDOW upload ciphertext forwarded before stall"
+    );
+    assert!(
+        !uploader.is_finished(),
+        "uploader must stay stalled until bridge shutdown"
+    );
+
+    let final_status = tokio::time::timeout(Duration::from_secs(5), bridge.shutdown_and_wait())
+        .await
+        .expect("bridge shutdown stalled under zero upload credit");
+    assert_eq!(final_status.active_requests, 0);
+    assert!(!final_status.listener_active);
+    tokio::time::timeout(Duration::from_secs(5), uploader)
+        .await
+        .expect("uploader must exit promptly after bridge shutdown")
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("home accept_stream teardown timed out after bridge shutdown"),
+        Err(spl_home::HomeError::PeerGone)
+    ));
+    let close = home.connection.carrier_counts().close;
+    assert!(
+        matches!(
+            close,
+            spl_home::CarrierClose::PeerEof { .. } | spl_home::CarrierClose::PeerReadFailed
+        ),
+        "expected peer carrier teardown after bridge shutdown, got {close:?}"
+    );
+    let mut discard = [0u8; 64];
+    let stream_err = tokio::time::timeout(Duration::from_secs(5), stream1.read(&mut discard))
+        .await
+        .expect("home stream1 read teardown timed out after bridge shutdown")
+        .expect_err("stalled upload stream must see reset or carrier teardown");
+    assert!(
+        matches!(
+            stream_err.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+        ),
+        "unexpected home stream1 error after bridge shutdown: {stream_err:?}"
+    );
+    drop(stream1);
+    home.pump_task.abort();
+
+    verify_fresh_relayed_tunnel(&fixture, &mut relay).await;
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_home_close_under_stalled_download_releases_writer_and_allows_fresh_tunnel() {
+    let fixture = home_bridge_fixture();
+    let mut relay = HomeRelayServer::start(&fixture).await;
+    let bridge =
+        start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+    let port = bridge.port();
+    let cap = capability_from(&bridge);
+
+    let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "GET /stream/close HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\n\r\n",
+        loopback_host(port),
+        cap_cookie(&cap),
+    );
+    local.write_all(req.as_bytes()).await.unwrap();
+    local.flush().await.unwrap();
+
+    let mut home = relay.next_home().await;
+    let mut stream1 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+        .await
+        .expect("stream accept timed out")
+        .unwrap();
+    let _ = read_home_request_head(&mut stream1).await;
+    stream1
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+        .await
+        .unwrap();
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let writer_task = tokio::spawn(async move {
+        write_home_until_credit_parked(&mut stream1, paused_rx, parked_tx).await
+    });
+
+    let (status, body_read) = read_loopback_head_and_body_min(&mut local, INITIAL_WINDOW / 2).await;
+    assert_eq!(status, 200);
+    assert!(body_read >= INITIAL_WINDOW / 2);
+    let _ = paused_tx.send(());
+
+    let total_written = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+        .await
+        .expect("home writer never parked at zero credit")
+        .unwrap();
+    assert!(total_written > INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM);
+    assert!(
+        !writer_task.is_finished(),
+        "stalled writer must still be parked before home.close()"
+    );
+
+    home.connection.close().unwrap();
+
+    let writer_err = tokio::time::timeout(Duration::from_secs(5), writer_task)
+        .await
+        .expect("home.close() must wake credit-blocked writer promptly")
+        .unwrap()
+        .expect_err("closed home writer must fail");
+    assert_eq!(writer_err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("accept_stream drain timed out"),
+        Err(spl_home::HomeError::PeerGone)
+    ));
+    assert_eq!(
+        home.connection.carrier_counts().close,
+        spl_home::CarrierClose::LocalClose
+    );
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), local.read_to_end(&mut rest))
+        .await
+        .expect("client read must end after home.close()")
+        .expect("loopback read should reach clean EOF after home.close()");
+    bridge.shutdown_and_wait().await;
+    home.pump_task.abort();
+
+    verify_fresh_relayed_tunnel(&fixture, &mut relay).await;
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_abrupt_carrier_drop_under_stalled_download_releases_writer_and_allows_fresh_tunnel()
+ {
+    let fixture = home_bridge_fixture();
+    let mut relay = HomeRelayServer::start(&fixture).await;
+    let bridge =
+        start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+    let port = bridge.port();
+    let cap = capability_from(&bridge);
+
+    let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "GET /stream/drop HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\n\r\n",
+        loopback_host(port),
+        cap_cookie(&cap),
+    );
+    local.write_all(req.as_bytes()).await.unwrap();
+    local.flush().await.unwrap();
+
+    let mut home = relay.next_home().await;
+    let mut stream1 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+        .await
+        .expect("stream accept timed out")
+        .unwrap();
+    let _ = read_home_request_head(&mut stream1).await;
+    stream1
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+        .await
+        .unwrap();
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let writer_task = tokio::spawn(async move {
+        write_home_until_credit_parked(&mut stream1, paused_rx, parked_tx).await
+    });
+
+    let (status, body_read) = read_loopback_head_and_body_min(&mut local, INITIAL_WINDOW / 2).await;
+    assert_eq!(status, 200);
+    assert!(body_read >= INITIAL_WINDOW / 2);
+    let _ = paused_tx.send(());
+
+    let total_written = tokio::time::timeout(Duration::from_secs(10), parked_rx)
+        .await
+        .expect("home writer never parked at zero credit")
+        .unwrap();
+    assert!(total_written > INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM);
+    assert!(
+        !writer_task.is_finished(),
+        "stalled writer must still be parked before abrupt carrier drop"
+    );
+
+    // Abruptly kill the relayed WebSocket pump task (not JournalBridgeHandle graceful shutdown).
+    home.pump_task.abort();
+    assert!(
+        home.pump_task
+            .await
+            .expect_err("aborted pump task must cancel")
+            .is_cancelled()
+    );
+
+    let writer_err = tokio::time::timeout(Duration::from_secs(5), writer_task)
+        .await
+        .expect("abrupt carrier drop must wake credit-blocked writer promptly")
+        .unwrap()
+        .expect_err("dropped carrier writer must fail");
+    assert_eq!(writer_err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("accept_stream drain timed out"),
+        Err(spl_home::HomeError::PeerGone)
+    ));
+    let close = home.connection.carrier_counts().close;
+    assert!(
+        matches!(
+            close,
+            spl_home::CarrierClose::PeerEof { .. }
+                | spl_home::CarrierClose::PeerReadFailed
+                | spl_home::CarrierClose::WriteFailed
+        ),
+        "unexpected close reason after abrupt relay drop: {close:?}"
+    );
+    drop(local);
+    bridge.shutdown_and_wait().await;
+
+    verify_fresh_relayed_tunnel(&fixture, &mut relay).await;
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_head_and_date_age_preserve_single_carrier() {
+    for prefix in ["/buffered", "/stream"] {
+        let fixture = home_bridge_fixture();
+        let mut relay = HomeRelayServer::start(&fixture).await;
+        let bridge =
+            start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+        let port = bridge.port();
+        let cap = capability_from(&bridge);
+
+        let head_target = format!("{prefix}/head");
+        let head_client = spawn_relay_req(port, "HEAD", head_target, &cap);
+        let mut home = relay.next_home().await;
+        let mut s1 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("HEAD stream accept timed out")
+            .unwrap();
+        let id1 = s1.id();
+        let _ = read_home_request_head(&mut s1).await;
+        s1.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nDate: Mon, 14 Dec 2026 08:00:00 GMT\r\nAge: 12\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        s1.shutdown().await.unwrap();
+        let resp1 = tokio::time::timeout(Duration::from_secs(5), head_client)
+            .await
+            .expect("HEAD response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp1), 200, "prefix={prefix}");
+        assert_eq!(response_body(&resp1), "", "prefix={prefix}");
+        assert_eq!(header_values_ci(&resp1, "content-length"), vec!["7"]);
+        assert_eq!(
+            header_values_ci(&resp1, "date"),
+            vec!["Mon, 14 Dec 2026 08:00:00 GMT"]
+        );
+        assert_eq!(header_values_ci(&resp1, "age"), vec!["12"]);
+
+        let get_target = format!("{prefix}/after");
+        let get_client = spawn_relay_req(port, "GET", get_target, &cap);
+        let mut s2 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("follow-on GET accept timed out")
+            .unwrap();
+        let id2 = s2.id();
+        assert!(id2 > id1);
+        let _ = read_home_request_head(&mut s2).await;
+        s2.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nDate: Mon, 14 Dec 2026 08:00:00 GMT\r\nAge: 12\r\n\r\njournal",
+        )
+        .await
+        .unwrap();
+        s2.shutdown().await.unwrap();
+        let resp2 = tokio::time::timeout(Duration::from_secs(5), get_client)
+            .await
+            .expect("follow-on GET response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp2), 200, "prefix={prefix}");
+        assert_eq!(response_body(&resp2), "journal", "prefix={prefix}");
+        assert_eq!(header_values_ci(&resp2, "content-length"), vec!["7"]);
+        assert_eq!(
+            header_values_ci(&resp2, "date"),
+            vec!["Mon, 14 Dec 2026 08:00:00 GMT"]
+        );
+        assert_eq!(header_values_ci(&resp2, "age"), vec!["12"]);
+        assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 1);
+
+        bridge.shutdown_and_wait().await;
+        home.pump_task.abort();
+        relay.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_bodyless_statuses_omit_content_length_and_preserve_single_carrier() {
+    for prefix in ["/buffered", "/stream"] {
+        let fixture = home_bridge_fixture();
+        let mut relay = HomeRelayServer::start(&fixture).await;
+        let bridge =
+            start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+        let port = bridge.port();
+        let cap = capability_from(&bridge);
+
+        let mut home_opt: Option<AcceptedRelayedHome> = None;
+        let mut last_id = 0u32;
+
+        for (method, path_suffix, status_line, expected_status) in [
+            ("GET", "s304", "304 Not Modified", 304u16),
+            ("GET", "s204", "204 No Content", 204),
+            ("GET", "s103", "103 Early Hints", 103),
+            ("HEAD", "h304", "304 Not Modified", 304),
+        ] {
+            let target = format!("{prefix}/{path_suffix}");
+            let client = spawn_relay_req(port, method, target, &cap);
+            let home = if let Some(h) = home_opt.as_mut() {
+                h
+            } else {
+                home_opt = Some(relay.next_home().await);
+                home_opt.as_mut().unwrap()
+            };
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+                    .await
+                    .expect("bodyless stream accept timed out")
+                    .unwrap();
+            assert!(stream.id() > last_id);
+            last_id = stream.id();
+            let _ = read_home_request_head(&mut stream).await;
+            let raw = format!("HTTP/1.1 {status_line}\r\nContent-Length: 7\r\n\r\n");
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), client)
+                .await
+                .expect("bodyless response timed out")
+                .unwrap();
+            assert_eq!(
+                response_status(&resp),
+                expected_status,
+                "prefix={prefix} {method} {status_line}"
+            );
+            assert_eq!(response_body(&resp), "");
+            assert!(
+                header_values_ci(&resp, "content-length").is_empty(),
+                "bodyless response must omit Content-Length: {}",
+                response_head_lower(&resp)
+            );
+        }
+
+        let home = home_opt.as_mut().unwrap();
+        let follow_target = format!("{prefix}/after");
+        let follow_client = spawn_relay_req(port, "GET", follow_target, &cap);
+        let mut follow =
+            tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+                .await
+                .expect("follow-on stream accept timed out")
+                .unwrap();
+        assert!(follow.id() > last_id);
+        let _ = read_home_request_head(&mut follow).await;
+        follow
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\njournal")
+            .await
+            .unwrap();
+        follow.shutdown().await.unwrap();
+        let follow_resp = tokio::time::timeout(Duration::from_secs(5), follow_client)
+            .await
+            .expect("follow-on response timed out")
+            .unwrap();
+        assert_eq!(response_status(&follow_resp), 200);
+        assert_eq!(response_body(&follow_resp), "journal");
+        assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 1);
+
+        bridge.shutdown_and_wait().await;
+        home_opt.unwrap().pump_task.abort();
+        relay.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_bodyless_stray_bytes_fail_closed_and_preserve_single_carrier() {
+    for prefix in ["/buffered", "/stream"] {
+        let fixture = home_bridge_fixture();
+        let mut relay = HomeRelayServer::start(&fixture).await;
+        let bridge =
+            start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+        let port = bridge.port();
+        let cap = capability_from(&bridge);
+
+        // Deliberately omit Content-Length so buffered mode cannot reject on a CL mismatch
+        // instead of the bodyless-status invariant.
+        let stray_target = format!("{prefix}/stray204");
+        let stray_client = spawn_relay_req(port, "GET", stray_target, &cap);
+        let mut home = relay.next_home().await;
+        let mut s1 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("stray stream accept timed out")
+            .unwrap();
+        let id1 = s1.id();
+        let _ = read_home_request_head(&mut s1).await;
+        s1.write_all(b"HTTP/1.1 204 No Content\r\n\r\nsmuggled")
+            .await
+            .unwrap();
+        let shutdown = s1.shutdown().await;
+        assert!(
+            shutdown.is_ok()
+                || shutdown
+                    .as_ref()
+                    .is_err_and(|err| err.kind() == io::ErrorKind::ConnectionReset),
+            "unexpected shutdown result on stray 204 stream: {shutdown:?}"
+        );
+        let resp1 = tokio::time::timeout(Duration::from_secs(5), stray_client)
+            .await
+            .expect("stray 204 response timed out")
+            .unwrap();
+        assert_eq!(
+            response_status(&resp1),
+            502,
+            "stray body on 204 must fail closed with 502 (prefix={prefix})"
+        );
+
+        let follow_target = format!("{prefix}/after");
+        let follow_client = spawn_relay_req(port, "GET", follow_target, &cap);
+        let mut s2 = tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("follow-on stream accept timed out")
+            .unwrap();
+        assert!(s2.id() > id1);
+        let _ = read_home_request_head(&mut s2).await;
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\njournal")
+            .await
+            .unwrap();
+        s2.shutdown().await.unwrap();
+        let resp2 = tokio::time::timeout(Duration::from_secs(5), follow_client)
+            .await
+            .expect("follow-on response timed out")
+            .unwrap();
+        assert_eq!(response_status(&resp2), 200);
+        assert_eq!(response_body(&resp2), "journal");
+        assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 1);
+
+        bridge.shutdown_and_wait().await;
+        home.pump_task.abort();
+        relay.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_bridge_streaming_bodyless_reset_after_head_fails_closed_and_preserves_single_carrier()
+ {
+    let fixture = home_bridge_fixture();
+    let mut relay = HomeRelayServer::start(&fixture).await;
+    let bridge =
+        start_streaming_relay_bridge(fixture.relay_only_credential(relay.origin.clone())).await;
+    let port = bridge.port();
+    let cap = capability_from(&bridge);
+
+    // Warmup GET 200 flushes TLS 1.3 NewSessionTicket records so CountingWriteIo observes
+    // only our 304 response head write below.
+    let warm_client = spawn_relay_req(port, "GET", "/buffered/warm", &cap);
+    let mut home = relay.next_home().await;
+    let mut warm_stream =
+        tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("warmup stream accept timed out")
+            .unwrap();
+    let warm_id = warm_stream.id();
+    let _ = read_home_request_head(&mut warm_stream).await;
+    warm_stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
+        .await
+        .unwrap();
+    warm_stream.shutdown().await.unwrap();
+    let warm_resp = tokio::time::timeout(Duration::from_secs(5), warm_client)
+        .await
+        .expect("warmup response timed out")
+        .unwrap();
+    assert_eq!(response_status(&warm_resp), 200);
+    assert_eq!(response_body(&warm_resp), "warm");
+
+    let client_304 = spawn_relay_req(port, "GET", "/stream/reset304", &cap);
+    let mut stream_304 =
+        tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("304 stream accept timed out")
+            .unwrap();
+    let id_304 = stream_304.id();
+    assert!(id_304 > warm_id);
+    let _ = read_home_request_head(&mut stream_304).await;
+
+    let before_bytes = home.home_written.load(Ordering::SeqCst);
+    stream_304
+        .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while home.home_written.load(Ordering::SeqCst) == before_bytes {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("304 response head must reach HomeConnection wire before reset");
+    stream_304
+        .reset(spl_home::ResetReason::InternalError)
+        .unwrap();
+
+    let resp_304 = tokio::time::timeout(Duration::from_secs(5), client_304)
+        .await
+        .expect("streaming 304+reset response timed out")
+        .unwrap();
+    assert_eq!(
+        response_status(&resp_304),
+        502,
+        "streaming 304 followed by stream reset must fail closed with 502"
+    );
+
+    let follow_client = spawn_relay_req(port, "GET", "/stream/after", &cap);
+    let mut follow_stream =
+        tokio::time::timeout(Duration::from_secs(5), home.connection.accept_stream())
+            .await
+            .expect("follow-on stream accept timed out")
+            .unwrap();
+    assert!(follow_stream.id() > id_304);
+    let _ = read_home_request_head(&mut follow_stream).await;
+    follow_stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\njournal")
+        .await
+        .unwrap();
+    follow_stream.shutdown().await.unwrap();
+    let follow_resp = tokio::time::timeout(Duration::from_secs(5), follow_client)
+        .await
+        .expect("follow-on response timed out")
+        .unwrap();
+    assert_eq!(response_status(&follow_resp), 200);
+    assert_eq!(response_body(&follow_resp), "journal");
+    assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 1);
+
+    bridge.shutdown_and_wait().await;
+    home.pump_task.abort();
+    relay.abort();
+}

@@ -11,6 +11,9 @@ use crate::{
 use std::{net::Ipv4Addr, sync::Arc};
 use zeroize::Zeroizing;
 
+mod bundle;
+pub use bundle::Access;
+
 const ENVELOPE: &str = "https://go.solstone.app/p#";
 
 /// Only the network destination, in journal order for sequential direct attempts.

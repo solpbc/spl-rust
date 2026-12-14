@@ -3,8 +3,7 @@
 
 //! Relay pair-window derivations.
 //!
-//! `jid_from_spki` is the relay-pairing journal-identity integrity check. It can
-//! be promoted later if direct pairing needs the same journal identity.
+//! Both direct and relay pairing derive identity from the canonical journal key.
 
 use hkdf::Hkdf;
 use p256::pkcs8::der::Decode;
@@ -51,6 +50,15 @@ pub fn jid_from_spki(spki_der: &[u8]) -> Result<String, JidError> {
 /// # Errors
 /// Refuses the same malformed keys as [`jid_from_spki`].
 pub fn jid_bytes_from_spki(spki_der: &[u8]) -> Result<[u8; 16], JidError> {
+    let canonical = canonical_spki(spki_der)?;
+    Ok(derive_jid(&canonical))
+}
+
+/// Normalize the paired CA key for signature checks, including compressed P-256.
+///
+/// # Errors
+/// Reject malformed DER, unsupported algorithms and invalid points.
+pub fn canonical_spki(spki_der: &[u8]) -> Result<Vec<u8>, JidError> {
     let spki = SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|_| JidError::MalformedSpki)?;
     if spki.subject_public_key.as_bytes().is_none() {
         return Err(JidError::MalformedSpki);
@@ -62,19 +70,15 @@ pub fn jid_bytes_from_spki(spki_der: &[u8]) -> Result<[u8; 16], JidError> {
         Err(_) => return Err(JidError::InvalidPoint),
     };
 
-    Ok(jid_from_public_key(&public_key))
+    public_key
+        .to_public_key_der()
+        .map(|doc| doc.as_bytes().to_vec())
+        .map_err(|_| JidError::InvalidPoint)
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "a validated P-256 public key always has a fixed valid SPKI DER encoding"
-)]
-fn jid_from_public_key(public_key: &p256::PublicKey) -> [u8; 16] {
-    let canonical_der = public_key
-        .to_public_key_der()
-        .expect("validated P-256 public key encodes as DER");
+fn derive_jid(canonical_der: &[u8]) -> [u8; 16] {
     let mut raw = hkdf16(
-        canonical_der.as_bytes(),
+        canonical_der,
         Some(b"solstone/journal/v1"),
         b"solstone/jid/uuidv8/v1",
     );

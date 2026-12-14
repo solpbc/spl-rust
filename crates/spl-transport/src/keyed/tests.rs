@@ -17,7 +17,7 @@ const DEV: [u8; 32] = [27; 32];
 const ID: [u8; 16] = [11; 16];
 const LIMIT: Duration = Duration::from_secs(4);
 
-fn server(alpn: bool) -> TlsAcceptor {
+pub(super) fn server(alpn: bool) -> TlsAcceptor {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
     let mut params = CertificateParams::default();
     params.not_after = rcgen::date_time_ymd(2000, 1, 1);
@@ -115,7 +115,7 @@ fn approve(auth: Auth) -> [u8; 34] {
     live.authorized()
 }
 
-async fn closed(tls: &mut TlsStream<DuplexStream>) {
+pub(super) async fn closed(tls: &mut TlsStream<DuplexStream>) {
     let mut buf = [0; 1];
     match tokio::time::timeout(LIMIT, tls.read(&mut buf))
         .await
@@ -441,10 +441,15 @@ async fn move_identity_precedes_request_and_only_matching_successor_is_returned(
         "signature",
         "issuer",
         "handle",
+        "compressed",
         "valid",
     ] {
         let (a, b) = duplex(65536);
-        let der = ca.der().clone();
+        let der = if case == "compressed" {
+            compressed_ca(&issuer).der().clone()
+        } else {
+            ca.der().clone()
+        };
         let staged = csr.der().to_vec();
         let spki = device.public_key_der();
         let client = tokio::spawn(async move {
@@ -492,7 +497,7 @@ async fn move_identity_precedes_request_and_only_matching_successor_is_returned(
         }
         drop(tls);
         let result = client.await.unwrap();
-        if case == "valid" {
+        if matches!(case, "compressed" | "valid") {
             assert!(result.is_ok_and(
                 |r| r.response.successor() == [9; 16] && r.cid == ca::sha256(leaf.der())
             ));
@@ -500,4 +505,25 @@ async fn move_identity_precedes_request_and_only_matching_successor_is_returned(
             assert!(result.err() == Some(Failure::Uncertain), "{case}");
         }
     }
+}
+
+pub(super) fn compressed_ca(key: &KeyPair) -> rcgen::Certificate {
+    struct Compressed([u8; 33]);
+    impl rcgen::PublicKeyData for Compressed {
+        fn der_bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            &rcgen::PKCS_ECDSA_P256_SHA256
+        }
+    }
+    let spki = key.public_key_der();
+    let point = &spki[spki.len() - 65..];
+    let mut compressed = [0; 33];
+    compressed[0] = 2 | (point[64] & 1);
+    compressed[1..].copy_from_slice(&point[1..33]);
+    let ordinary = CertificateParams::default().self_signed(key).unwrap();
+    CertificateParams::default()
+        .signed_by(&Compressed(compressed), &ordinary, key)
+        .unwrap()
 }

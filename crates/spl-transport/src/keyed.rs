@@ -144,18 +144,18 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+mod identity;
+mod pairing;
+pub use pairing::{PairingLeg, pair_home};
 mod movement;
 pub use movement::{Operation, Restored, Successor, move_device};
 
-async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+async fn inner<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    kind: ProofKind,
-    id: [u8; 16],
-    parent: &[u8; 32],
     deadline: Instant,
 ) -> Result<(tokio_rustls::client::TlsStream<S>, [u8; 32]), Failure> {
     let failed = || Failure::Unavailable;
-    let mut tls = connector()?
+    let tls = connector()?
         .connect(crate::tls::pinned_server_name(), stream)
         .await
         .map_err(|_| failed())?;
@@ -169,6 +169,18 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     let binding = session
         .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
         .map_err(|_| failed())?;
+    Ok((tls, binding))
+}
+
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    kind: ProofKind,
+    id: [u8; 16],
+    parent: &[u8; 32],
+    deadline: Instant,
+) -> Result<(tokio_rustls::client::TlsStream<S>, [u8; 32]), Failure> {
+    let failed = || Failure::Unavailable;
+    let (mut tls, binding) = inner(stream, deadline).await?;
     let (pending, auth) = Pending::begin(kind, id, binding, parent).ok_or_else(failed)?;
     tls.write_all(&auth).await.map_err(|_| failed())?;
     tls.flush().await.map_err(|_| failed())?;

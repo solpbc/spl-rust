@@ -240,3 +240,93 @@ fn writer_rejects_invalid_routes_before_emitting_a_fragment() {
         assert!(parse(&crockford::encode(&wire)).is_none());
     }
 }
+
+const JID: &str = "5620bab1-476a-88df-93d4-f4f525b991dd";
+const HEADER: &str = r#"{"typ":"JWT","alg":"EdDSA","kid":"018bcfe5-6800-7000-8000-000000000002"}"#;
+const CLAIMS: &str = r#"{"iss":"link.solstone.app","sub":"instance:5620bab1-476a-88df-93d4-f4f525b991dd","aud":"spl-relay","scope":"session.dial","ver":2,"instance_id":"5620bab1-476a-88df-93d4-f4f525b991dd","iat":20,"exp":40,"jti":"018bcfe5-6800-7000-8000-000000000001"}"#;
+
+fn bundle(origin: &str, header: &str, claims: &str, end: &str) -> Vec<u8> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let token = format!(
+        "{}.{}.{}{end}",
+        B64.encode(header),
+        B64.encode(claims),
+        B64.encode([0; 64])
+    );
+    let mut wire = vec![2];
+    for s in [origin, token.as_str()] {
+        wire.extend(u16::try_from(s.len()).unwrap().to_be_bytes());
+        wire.extend(s.as_bytes());
+    }
+    wire.extend(40u64.to_be_bytes());
+    wire
+}
+
+#[test]
+fn supplied_access_requires_the_selected_origin_identity_and_freshness() {
+    use pairlink::v2::Access;
+    let origin = DEFAULT_RELAY_ORIGIN;
+    let relay = Route::Relay(origin.to_owned());
+    let direct = Route::Direct {
+        addresses: vec![Ipv4Addr::LOCALHOST],
+        port: 1,
+    };
+    let other = "https://relay.example";
+    let good = bundle(origin, HEADER, CLAIMS, "");
+    for route in [&relay, &direct] {
+        let access = Access::decode(&good, route, JID, 30).unwrap();
+        assert_eq!(access.origin(), origin);
+        assert!(access.bearer(origin, 39).is_some());
+        assert!(access.bearer(other, 39).is_none());
+        assert!(access.bearer(origin, 40).is_none());
+        assert!(Access::decode(&good, route, JID, 40).is_none());
+        assert!(Access::decode(&good, route, "other", 30).is_none());
+        for bad in ["http://link.solstone.app", "https://link.solstone.app/"] {
+            assert!(Access::decode(&bundle(bad, HEADER, CLAIMS, ""), route, JID, 30).is_none());
+        }
+    }
+    assert!(Access::decode(&good, &Route::Relay(other.to_owned()), JID, 30).is_none());
+    let reject = |wire: &[u8]| assert!(Access::decode(wire, &relay, JID, 30).is_none());
+    for end in ["=", ".more", "a"] {
+        reject(&bundle(origin, HEADER, CLAIMS, end));
+    }
+    for (i, b) in good.iter().enumerate() {
+        if i == 0 || i == 2 || i == good.len() - 1 {
+            let mut damaged = good.clone();
+            damaged[i] = *b ^ 1;
+            reject(&damaged);
+        }
+        reject(&good[..i]);
+    }
+    let mut extra = good;
+    extra.push(0);
+    reject(&extra);
+    for (from, to) in [
+        ("EdDSA", "none"),
+        ("JWT", "JWS"),
+        ("7000", "4000"),
+        ("{", r#"{"typ":"JWT","#),
+        ("{", r#"{"other":1,"#),
+    ] {
+        reject(&bundle(origin, &HEADER.replace(from, to), CLAIMS, ""));
+    }
+    for (from, to) in [
+        ("link.solstone.app", "relay.example"),
+        ("instance:", "other:"),
+        ("spl-relay", "other"),
+        ("session.dial", "session.listen"),
+        ("7000", "4000"),
+        ("8000", "1000"),
+        (":20,", ":40,"),
+        (":20,", ":20.0,"),
+        (":2,", ":2.0,"),
+        (":2,", ":1,"),
+        (":40,", ":41,"),
+        ("instance_id", "name"),
+        (r#""instance_id":"5"#, r#""instance_id":"6"#),
+        ("{", r#"{"ver":2,"#),
+        ("{", r#"{"other":1,"#),
+    ] {
+        reject(&bundle(origin, HEADER, &CLAIMS.replace(from, to), ""));
+    }
+}

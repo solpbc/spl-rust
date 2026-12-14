@@ -2,17 +2,16 @@
 // Copyright (c) 2026 sol pbc
 
 //! One phone move attempt. The boot TLS certificate is never a journal identity.
+use super::identity::Journal;
 use super::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, CertificateDer, Failure,
-    Instant, Ordering, ProofKind, authenticate, bounded, ca, failure,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, Failure, Instant, Ordering,
+    ProofKind, authenticate, bounded, ca, failure,
 };
 use spl_core::{
     generation::Parents,
     movement::{MoveRequest, Moved, identity_input},
-    relay_window::jid_bytes_from_spki,
 };
 use tokio_rustls::client::TlsStream;
-use webpki::{EndEntityCert, aws_lc_rs::ECDSA_P256_SHA256 as ALG};
 
 /// Use only after establishing that the device-bound traffic key is absent.
 pub struct Restored<'a> {
@@ -55,7 +54,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Identified<S> {
         mut tls: TlsStream<S>,
         binding: &[u8; 32],
         id: &[u8; 16],
-        issuer: &EndEntityCert<'_>,
+        issuer: &Journal,
     ) -> Option<Self> {
         if tls.read_u8().await.ok()? != 0x33 {
             return None;
@@ -64,9 +63,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Identified<S> {
         let mut signature = [0; 72];
         let sig = signature.get_mut(..len)?;
         tls.read_exact(sig).await.ok()?;
-        issuer
-            .verify_signature(ALG, &identity_input(binding, id)?, sig)
-            .ok()?;
+        issuer.verify(&identity_input(binding, id)?, sig)?;
         Some(Self(tls))
     }
 
@@ -96,19 +93,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Identified<S> {
     }
 }
 
-fn verified(issuer: &EndEntityCert<'_>, spki: &[u8], der: &[u8]) -> Option<()> {
-    let cert = CertificateDer::from(der);
-    let leaf = EndEntityCert::try_from(&cert).ok()?;
-    if leaf.issuer() != issuer.subject()
-        || leaf.subject_public_key_info().as_ref() != spki
-        || ca::signature_algorithm(der).ok()? != ALG.signature_alg_id().as_ref()
-    {
-        return None;
-    }
-    let (tbs, sig) = ca::extract_tbs_and_signature(der).ok()?;
-    issuer.verify_signature(ALG, &tbs, &sig).ok()
-}
-
 /// Authenticate the original journal, then send one staged MOVE over a fresh
 /// stream. No HTTP, automatic retry or local storage. Cancellation can lose
 /// the response after issuance. Retain the staged operation for exact replay.
@@ -125,10 +109,8 @@ pub async fn move_device<S: AsyncRead + AsyncWrite + Unpin>(
     let wrote = AtomicBool::new(false);
     let exchange = async {
         let off = Failure::Unavailable;
-        let cert = CertificateDer::from(old.ca_der);
-        let issuer = EndEntityCert::try_from(&cert).map_err(|_| off)?;
-        let jid =
-            jid_bytes_from_spki(issuer.subject_public_key_info().as_ref()).map_err(|_| off)?;
+        let issuer = Journal::from_ca(old.ca_der).ok_or(off)?;
+        let jid = issuer.jid;
         if !ca::is_ec_p256_spki(op.spki) || ca::csr_spki(op.csr).ok() != Some(op.spki) {
             return Err(off);
         }
@@ -144,7 +126,9 @@ pub async fn move_device<S: AsyncRead + AsyncWrite + Unpin>(
         if response.successor() == old.id {
             return Err(Failure::Uncertain);
         }
-        verified(&issuer, op.spki, response.leaf()).ok_or(Failure::Uncertain)?;
+        issuer
+            .check_leaf(op.spki, response.leaf())
+            .ok_or(Failure::Uncertain)?;
         let parents = response
             .parents(&request, old.migration, &jid)
             .ok_or(Failure::Uncertain)?;

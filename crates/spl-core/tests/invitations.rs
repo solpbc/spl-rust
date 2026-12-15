@@ -19,10 +19,6 @@ fn bytes(v: &Value) -> Vec<u8> {
 }
 
 #[test]
-#[expect(
-    clippy::manual_assert_eq,
-    reason = "do not print complete pairing material on failure"
-)]
 fn frozen_links_through_writer_paste_and_hello() {
     let root: Value =
         serde_json::from_str(include_str!("../../../conformance/bundle/spl2.json")).unwrap();
@@ -54,7 +50,8 @@ fn frozen_links_through_writer_paste_and_hello() {
         let window = bytes(&expected["w"]).try_into().unwrap();
         let secret = bytes(&expected["psec"]).try_into().unwrap();
         let fragment = encode(&route, window, &secret).unwrap();
-        assert!(fragment.expose() == text);
+        // Keep the full pairing material out of assertion diagnostics.
+        assert!(fragment.expose().eq(text.as_str()));
         let pair = vectors
             .iter()
             .find(|v| v["operation"] == "pair" && v["inputs"]["version"] == version)
@@ -65,7 +62,11 @@ fn frozen_links_through_writer_paste_and_hello() {
             let parsed = parse(&pasted).unwrap();
             assert!(parsed.route() == &route && parsed.window() == window);
             let (_, hello) = parsed.begin(cb).unwrap();
-            assert!(hello.as_slice() == bytes(&pair["expected"]["hello"]));
+            assert!(
+                hello
+                    .as_slice()
+                    .eq(bytes(&pair["expected"]["hello"]).as_slice())
+            );
         }
     }
     assert_eq!(kinds, [7, 8].into());

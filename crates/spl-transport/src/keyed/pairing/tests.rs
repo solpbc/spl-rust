@@ -14,10 +14,10 @@ use spl_core::{
 use std::{sync::Arc, time::Duration};
 use tokio::io::duplex;
 
-const W: [u8; 16] = [33; 16];
-const KEY: [u8; 32] = [89; 32];
-const ID: [u8; 16] = [52; 16];
-fn direct() -> Route {
+pub(super) const W: [u8; 16] = [33; 16];
+pub(super) const KEY: [u8; 32] = [89; 32];
+pub(super) const ID: [u8; 16] = [52; 16];
+pub(super) fn direct() -> Route {
     Route::Direct {
         addresses: vec![[192, 168, 0, 2].into()],
         port: 443,

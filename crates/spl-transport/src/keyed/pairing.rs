@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 sol pbc
 
-//! SPL/2 pairing before issuance. No unrestricted access to inner TLS.
+//! SPL/2 pairing through COMMIT. No unrestricted access to inner TLS.
 use super::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, Failure, Instant, bounded,
     identity::Journal, inner,
@@ -14,6 +14,9 @@ use spl_core::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_rustls::client::TlsStream;
 
+mod commit;
+pub use commit::{Enrollment, Unconfirmed};
+
 struct Verified {
     journal: Journal,
     ca: Vec<u8>,
@@ -24,7 +27,7 @@ struct Verified {
 /// One authenticated home on its original restricted pairing leg.
 /// Dropping it ends the attempt. No device has been issued yet.
 pub struct PairingLeg<S> {
-    _stream: TlsStream<S>,
+    stream: TlsStream<S>,
     home: Verified,
 }
 impl<S> PairingLeg<S> {
@@ -40,7 +43,7 @@ impl<S> PairingLeg<S> {
     pub fn id(&self) -> [u8; 16] {
         self.home.transcript.id()
     }
-    /// No capability is released before pairing completes.
+    /// Only the staging callback receives the capability, before COMMIT.
     pub fn relay_expiry(&self) -> Option<u64> {
         self.home.relay.as_ref().map(Access::expires)
     }
@@ -104,7 +107,7 @@ pub async fn pair_home<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|_| off)?
             .as_secs();
         let home = verify(pending, &wire, invitation.route(), now).ok_or(off)?;
-        Ok(PairingLeg { _stream: tls, home })
+        Ok(PairingLeg { stream: tls, home })
     };
     bounded(attempt, deadline, &AtomicBool::new(false)).await
 }

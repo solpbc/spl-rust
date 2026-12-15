@@ -124,7 +124,8 @@ pub struct Generation<'a> {
 /// Failure of one leg. Never negotiate a legacy retry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// Retain the generation. No application write started.
+    /// Keep local state. No traffic request, MOVE or COMMIT started.
+    /// Pairing issuance and staging may already have happened.
     Unavailable,
     /// Verified for this handle only. Compare with the current generation before retirement.
     Revoked([u8; 16]),
@@ -146,7 +147,7 @@ pub struct Request<'a> {
 
 mod identity;
 mod pairing;
-pub use pairing::{PairingLeg, pair_home};
+pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_home};
 mod movement;
 pub use movement::{Operation, Restored, Successor, move_device};
 

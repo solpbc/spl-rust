@@ -1205,8 +1205,8 @@ impl MuxCarrier {
     ) -> Arc<CarrierHandle> {
         let (stream, kind) = dialed.into_parts();
         let route = match &kind {
-            CarrierKind::Lan => SelectedPath::Direct,
-            CarrierKind::Relay { .. } => SelectedPath::Relay,
+            CarrierKind::Lan | CarrierKind::Keyed { relay: false } => SelectedPath::Direct,
+            CarrierKind::Relay { .. } | CarrierKind::Keyed { relay: true } => SelectedPath::Relay,
         };
         let (read, write) = split(stream);
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
@@ -1984,7 +1984,8 @@ async fn coordinator_task(
     let mut interval = tokio::time::interval(keepalive.interval.max(Duration::from_millis(1)));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval.tick().await;
-    let mut keepalive_enabled = keepalive.run_on_relay || matches!(kind, CarrierKind::Lan);
+    let mut keepalive_enabled = keepalive.run_on_relay
+        || matches!(kind, CarrierKind::Lan | CarrierKind::Keyed { relay: false });
     let mut outstanding: Option<OutstandingProbe> = None;
     let mut missed = 0u32;
     let mut next_nonce = 1u64;
@@ -2075,7 +2076,7 @@ async fn coordinator_task(
                     }
                     Some(CarrierCommand::SetKeepalive(new_policy)) => {
                         keepalive = new_policy;
-                        keepalive_enabled = keepalive.run_on_relay || matches!(kind, CarrierKind::Lan);
+                        keepalive_enabled = keepalive.run_on_relay || matches!(kind, CarrierKind::Lan | CarrierKind::Keyed { relay: false });
                         interval = tokio::time::interval(keepalive.interval.max(Duration::from_millis(1)));
                         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                         interval.tick().await;
@@ -2295,7 +2296,7 @@ fn build_termination(
 ) -> CarrierTermination {
     let relay_error = relay_termination_error(kind);
     let relay_ws_close = match kind {
-        CarrierKind::Lan => None,
+        CarrierKind::Lan | CarrierKind::Keyed { .. } => None,
         CarrierKind::Relay { termination } => termination.close_code(),
     };
     if relay_error.is_some() {
@@ -2349,7 +2350,7 @@ fn mark_carrier_dead(status: &SharedStatus, status_identity: &Arc<()>) {
 
 fn relay_termination_error(kind: &CarrierKind) -> Option<crate::RelayError> {
     match kind {
-        CarrierKind::Lan => None,
+        CarrierKind::Lan | CarrierKind::Keyed { .. } => None,
         CarrierKind::Relay { termination } => termination.current_error(),
     }
 }
@@ -2372,7 +2373,11 @@ fn classify_carrier_tls_alert(
     if !guard.acceptance.is_pending() {
         return None;
     }
-    let refusal = classify_tls_refusal(error);
+    // Only the authenticated AUTH verdict can retire a keyed device.
+    let refusal = match kind {
+        CarrierKind::Keyed { .. } => None,
+        _ => classify_tls_refusal(error),
+    };
     let Some(refusal) = refusal.filter(|_| relay_termination_error(kind).is_none()) else {
         // A failed write does not settle the attempt: the journal's verdict may
         // still be waiting to be read. The reader decides.
@@ -3559,6 +3564,74 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+    }
+
+    // SPL/2 Device and home proof. An alert in either direction after
+    // AUTH but before the first mux response cannot unpair a device.
+    struct KeyedRetry(std::sync::Mutex<Option<Box<dyn CarrierIo>>>);
+    impl CarrierOpener for KeyedRetry {
+        fn proxy_headers(
+            &self,
+            headers: &[(String, String)],
+        ) -> Result<Vec<(String, String)>, TransportError> {
+            Ok(headers.to_vec())
+        }
+        fn dial_carrier(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<DialedCarrier, TransportError>> + Send + '_>>
+        {
+            let io = self.0.lock().unwrap().take().unwrap_or_else(|| {
+                Box::new(ScriptedReadStream {
+                    reads: VecDeque::from([Ok(ping_bytes())]),
+                })
+            });
+            Box::pin(std::future::ready(Ok(DialedCarrier::keyed(io, true))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keyed_alerts_before_first_mux_response_allow_reconnect() {
+        use rustls::AlertDescription::{AccessDenied, CertificateUnknown};
+        for description in [AccessDenied, CertificateUnknown] {
+            for writer in [false, true] {
+                let fired = Arc::new(AtomicBool::new(false));
+                let waker = Arc::new(std::sync::Mutex::new(None));
+                let io: Box<dyn CarrierIo> = if writer {
+                    Box::new(AlertWriteStream { description })
+                } else {
+                    Box::new(InjectedTlsErrorStream {
+                        error: rustls::Error::AlertReceived(description),
+                        fired: fired.clone(),
+                        waker: waker.clone(),
+                    })
+                };
+                let status = crate::journal_bridge::new_status();
+                let mux = test_mux_carrier(
+                    Arc::new(KeyedRetry(std::sync::Mutex::new(Some(io)))),
+                    status.clone(),
+                );
+                let mut rx = mux
+                    .open_stream("GET", "/first", &[], 0)
+                    .await
+                    .unwrap()
+                    .response;
+                if !writer {
+                    fire_injected_error(&fired, &waker);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap();
+                assert!(rx.carrier_failure().is_none());
+                assert_eq!(lock_status(&status).snapshot.terminal_reason, None);
+                assert_eq!(lock_status(&status).snapshot.refusals, 0);
+                let _second = mux.open_stream("GET", "/next", &[], 0).await.unwrap();
+                let _ = wait_for_status(&status, |snapshot| {
+                    snapshot.carrier_live && snapshot.last_failure.is_none()
+                })
+                .await;
+                mux.shutdown().await;
+            }
         }
     }
 

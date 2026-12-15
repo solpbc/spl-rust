@@ -13,6 +13,8 @@ use std::time::Duration;
 use tokio::io::{DuplexStream, duplex};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
+mod persistent;
+
 const DEV: [u8; 32] = [27; 32];
 const ID: [u8; 16] = [11; 16];
 const LIMIT: Duration = Duration::from_secs(4);
@@ -113,7 +115,10 @@ async fn confirming<F: Future<Output = bool>>(
 async fn receive(stream: DuplexStream) -> (TlsStream<DuplexStream>, Auth) {
     receive_kind(stream, ProofKind::Traffic).await
 }
-async fn receive_kind(stream: DuplexStream, kind: ProofKind) -> (TlsStream<DuplexStream>, Auth) {
+async fn receive_kind<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    kind: ProofKind,
+) -> (TlsStream<S>, Auth) {
     let mut tls = server(true).accept(stream).await.unwrap();
     let (_, session) = tls.get_ref();
     assert_eq!(session.alpn_protocol(), Some(ALPN));
@@ -658,7 +663,13 @@ pub(super) fn relay_bundle(jid: &str, origin: &str) -> Vec<u8> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use serde_json::json;
     let header = json!({"typ":"JWT","alg":"EdDSA","kid":"018bcfe5-6800-7000-8000-000000000002"});
-    let claims = json!({"iss":"relay.example","sub":format!("instance:{jid}"),"aud":"spl-relay","scope":"session.dial","ver":2,"instance_id":jid,"iat":20,"exp":5_000_000_000u64,"jti":"018bcfe5-6800-7000-8000-000000000001"});
+    let issuer = origin
+        .strip_prefix("https://")
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap();
+    let claims = json!({"iss":issuer,"sub":format!("instance:{jid}"),"aud":"spl-relay","scope":"session.dial","ver":2,"instance_id":jid,"iat":20,"exp":5_000_000_000u64,"jti":"018bcfe5-6800-7000-8000-000000000001"});
     let token = format!(
         "{}.{}.{}",
         B64.encode(header.to_string()),

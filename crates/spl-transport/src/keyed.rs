@@ -145,6 +145,8 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+mod carriers;
+pub use carriers::{CarrierRoute, Carriers};
 mod hosted;
 mod identity;
 pub use hosted::{RelayDevice, pair_relay_home};
@@ -250,17 +252,7 @@ where
 {
     let wrote = AtomicBool::new(false);
     let exchange = async {
-        let (tls, _) = authenticate(
-            stream,
-            ProofKind::Traffic,
-            generation.id,
-            generation.device,
-            deadline,
-        )
-        .await?;
-        if !confirm(generation.id).await || Instant::now() >= deadline {
-            return Err(Failure::Unavailable);
-        }
+        let tls = admit_traffic(stream, generation, deadline, confirm).await?;
         run_request_over_stream_with_options(
             tls,
             req.method,
@@ -276,6 +268,31 @@ where
         .map_err(|_| failure(&wrote))
     };
     bounded(exchange, deadline, &wrote).await
+}
+
+// Both ordinary requests and persistent carriers pass this same gate.
+async fn admit_traffic<S, F>(
+    stream: S,
+    generation: Generation<'_>,
+    deadline: Instant,
+    confirm: impl FnOnce([u8; 16]) -> F,
+) -> Result<tokio_rustls::client::TlsStream<S>, Failure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = bool>,
+{
+    let (tls, _) = authenticate(
+        stream,
+        ProofKind::Traffic,
+        generation.id,
+        generation.device,
+        deadline,
+    )
+    .await?;
+    if !confirm(generation.id).await || Instant::now() >= deadline {
+        return Err(Failure::Unavailable);
+    }
+    Ok(tls)
 }
 
 async fn bounded<T>(

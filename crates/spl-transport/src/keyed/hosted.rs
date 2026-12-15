@@ -66,6 +66,28 @@ impl RelayDevice<'_> {
         Some((dial_url(self.origin, self.jid).ok()?, access))
     }
 
+    pub(super) fn connect(
+        &self,
+    ) -> impl Future<Output = Result<Box<relay::WsByteDuplex>, Failure>> + use<> {
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|t| t.as_secs())
+                .map_err(|_| Failure::Unavailable)
+        };
+        let target = now().ok().and_then(|time| self.target(time));
+        let origin = self.origin.to_owned();
+        async move {
+            let off = Failure::Unavailable;
+            let (url, access) = target.ok_or(off)?;
+            let token = access.bearer(&origin, now()?).ok_or(off)?;
+            let ws = relay::dial_relay_ws(&url, token, relay::outer_config())
+                .await
+                .map_err(|_| off)?;
+            Ok(Box::new(relay::WsByteDuplex::new(ws).0))
+        }
+    }
+
     /// Validate the saved route, then use a fresh traffic leg under one deadline.
     /// The confirmation callback has the same contract as [`super::request_after_admission`].
     ///
@@ -79,19 +101,7 @@ impl RelayDevice<'_> {
         deadline: Instant,
         confirm: impl FnOnce([u8; 16]) -> F,
     ) -> Result<HttpResponse, Failure> {
-        let connect = async {
-            let off = Failure::Unavailable;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| off)?
-                .as_secs();
-            let (url, access) = self.target(now).ok_or(off)?;
-            let token = access.bearer(self.origin, now).ok_or(off)?;
-            let ws = relay::dial_relay_ws(&url, token, relay::outer_config())
-                .await
-                .map_err(|_| off)?;
-            Ok(Box::new(relay::WsByteDuplex::new(ws).0))
-        };
+        let connect = self.connect();
         let stream = bounded(Box::pin(connect), deadline, &AtomicBool::new(false)).await?;
         request_after_admission(stream, generation, request, deadline, confirm).await
     }

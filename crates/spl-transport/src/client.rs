@@ -177,6 +177,13 @@ pub struct DialedCarrier {
 }
 
 impl DialedCarrier {
+    pub(crate) fn keyed(stream: Box<dyn CarrierIo>, relay: bool) -> Self {
+        Self {
+            stream,
+            kind: CarrierKind::Keyed { relay },
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (Box<dyn CarrierIo>, CarrierKind) {
         (self.stream, self.kind)
     }
@@ -189,6 +196,7 @@ impl DialedCarrier {
 
 #[derive(Clone)]
 pub(crate) enum CarrierKind {
+    Keyed { relay: bool },
     Lan,
     Relay { termination: RelayTerminationHandle },
 }

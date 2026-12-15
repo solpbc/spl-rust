@@ -130,10 +130,18 @@ fn relay_url(relay_origin: &str, path: &str, instance_id: &str) -> Result<String
 }
 
 fn ws_origin(relay_origin: &str) -> Result<String, DialUrlError> {
-    let rewritten = if let Some(rest) = relay_origin.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = relay_origin.strip_prefix("http://") {
-        format!("ws://{rest}")
+    let rewritten = if relay_origin
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        format!("wss://{}", &relay_origin[8..])
+    } else if relay_origin
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        format!("ws://{}", &relay_origin[7..])
     } else {
         return Err(DialUrlError::UnsupportedScheme);
     };
@@ -206,6 +214,18 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_uppercase_https_to_wss() {
+        assert_eq!(
+            dial_url("HTTPS://link.solstone.app/", "inst").unwrap(),
+            "wss://link.solstone.app/session/dial?instance=inst"
+        );
+        assert_eq!(
+            pair_dial_url("HTTPS://relay.example:8443").unwrap(),
+            "wss://relay.example:8443/session/pair-dial"
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_scheme() {
         assert_eq!(
             dial_url("wss://link.solstone.app", "inst").unwrap_err(),
@@ -251,5 +271,20 @@ mod tests {
             pair_dial_url("wss://link.solstone.app").unwrap_err(),
             DialUrlError::UnsupportedScheme
         );
+        for multibyte in [
+            "€€€",
+            "€€€€",
+            "https€://link.solstone.app",
+            "http€://link.solstone.app",
+        ] {
+            assert_eq!(
+                pair_dial_url(multibyte).unwrap_err(),
+                DialUrlError::UnsupportedScheme
+            );
+            assert_eq!(
+                dial_url(multibyte, "inst").unwrap_err(),
+                DialUrlError::UnsupportedScheme
+            );
+        }
     }
 }

@@ -33,6 +33,20 @@ pub struct BridgeNames {
     pub protocol_version_header_name: String,
 }
 
+impl BridgeNames {
+    /// Construct loopback bridge names carrying only a capability cookie name
+    /// and empty cookie-prefix / reserved header names.
+    #[must_use]
+    pub fn loopback_only(capability_cookie_name: impl Into<String>) -> Self {
+        Self {
+            capability_cookie_name: capability_cookie_name.into(),
+            upstream_cookie_prefix: String::new(),
+            observer_header_name: String::new(),
+            protocol_version_header_name: String::new(),
+        }
+    }
+}
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -53,6 +67,15 @@ pub struct RequestHead {
     pub target: String,
     /// Header names are lowercased; values are trimmed but otherwise unchanged.
     pub headers: Vec<(String, String)>,
+}
+
+/// A structurally validated HTTP request head and its declared `u64` body length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRequestHeadU64 {
+    /// Parsed request-line and normalized headers.
+    pub head: RequestHead,
+    /// The single valid `Content-Length`, or zero when it is absent.
+    pub content_length: u64,
 }
 
 /// A structurally validated HTTP request head and its declared body length.
@@ -139,17 +162,14 @@ impl RequestHead {
     }
 }
 
-/// Parse and validate an HTTP request head.
-///
-/// Header names are matched case-insensitively. A request may have at most one
-/// `Content-Length`, may not use `Transfer-Encoding`, and may not carry
-/// `Expect` because the bridge does not implement interim responses.
+/// Parse and validate an HTTP request head, preserving a `u64` `Content-Length`
+/// so 32-bit platforms and 4 GiB uploads do not truncate.
 ///
 /// # Errors
 ///
 /// Returns [`RequestFramingError`] for an oversized or malformed head,
 /// unsupported transfer coding or expectation, or invalid body framing.
-pub fn parse_request_head(raw: &[u8]) -> Result<ValidatedRequestHead, RequestFramingError> {
+pub fn parse_request_head_u64(raw: &[u8]) -> Result<ValidatedRequestHeadU64, RequestFramingError> {
     let Some(split) = http::find_subsequence(raw, b"\r\n\r\n") else {
         return Err(if raw.len() > MAX_REQUEST_HEAD_BYTES {
             RequestFramingError::HeadTooLarge
@@ -209,14 +229,14 @@ pub fn parse_request_head(raw: &[u8]) -> Result<ValidatedRequestHead, RequestFra
         return Err(RequestFramingError::DuplicateContentLength);
     }
     let content_length = match content_lengths.first() {
-        Some(value) => parse_content_length(value)?,
+        Some(value) => parse_content_length_u64(value)?,
         None => 0,
     };
     if has_expectation {
         return Err(RequestFramingError::Expectation);
     }
 
-    Ok(ValidatedRequestHead {
+    Ok(ValidatedRequestHeadU64 {
         head: RequestHead {
             method,
             target,
@@ -226,14 +246,34 @@ pub fn parse_request_head(raw: &[u8]) -> Result<ValidatedRequestHead, RequestFra
     })
 }
 
-fn parse_content_length(value: &str) -> Result<usize, RequestFramingError> {
+/// Parse and validate an HTTP request head.
+///
+/// Header names are matched case-insensitively. A request may have at most one
+/// `Content-Length`, may not use `Transfer-Encoding`, and may not carry
+/// `Expect` because the bridge does not implement interim responses.
+///
+/// # Errors
+///
+/// Returns [`RequestFramingError`] for an oversized or malformed head,
+/// unsupported transfer coding or expectation, or invalid body framing.
+pub fn parse_request_head(raw: &[u8]) -> Result<ValidatedRequestHead, RequestFramingError> {
+    let validated = parse_request_head_u64(raw)?;
+    let content_length = usize::try_from(validated.content_length)
+        .map_err(|_| RequestFramingError::InvalidContentLength)?;
+    Ok(ValidatedRequestHead {
+        head: validated.head,
+        content_length,
+    })
+}
+
+fn parse_content_length_u64(value: &str) -> Result<u64, RequestFramingError> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(RequestFramingError::InvalidContentLength);
     }
-    value.bytes().try_fold(0usize, |length, byte| {
+    value.bytes().try_fold(0u64, |length, byte| {
         length
             .checked_mul(10)
-            .and_then(|length| length.checked_add((byte - b'0') as usize))
+            .and_then(|length| length.checked_add(u64::from(byte - b'0')))
             .ok_or(RequestFramingError::InvalidContentLength)
     })
 }
@@ -1276,5 +1316,16 @@ mod tests {
             "upstream_credential"
         );
         assert_eq!(RejectReason::BadHost.token(), "bad_host");
+    }
+
+    #[test]
+    fn parse_request_head_u64_accepts_lengths_above_u32_max() {
+        let len = (u32::MAX as u64) + 4096;
+        let raw =
+            format!("PUT /blob HTTP/1.1\r\nHost: 127.0.0.1:7657\r\nContent-Length: {len}\r\n\r\n");
+        let parsed = parse_request_head_u64(raw.as_bytes()).unwrap();
+        assert_eq!(parsed.content_length, len);
+        assert_eq!(parsed.head.method, "PUT");
+        assert_eq!(parsed.head.target, "/blob");
     }
 }

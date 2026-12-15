@@ -27,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
+use crate::socket_util::{self, DialOptions};
 use crate::tls::pinned_server_name;
 use crate::{
     TransportError, classify_dial_refusal, classify_direct_pairing_refusal, classify_tls_refusal,
@@ -81,17 +82,22 @@ pub(crate) async fn dial_tls(
     host: &str,
     port: u16,
 ) -> Result<TlsStream<TcpStream>, TransportError> {
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| {
-            TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("connect to {host}:{port} timed out"),
-            ))
-        })??;
-    tcp.set_nodelay(true).ok();
+    dial_tls_with_options(config, host, port, &DialOptions::default()).await
+}
 
-    handshake_tls(TlsConnector::from(config), tcp, host, port).await
+pub(crate) async fn dial_tls_with_options(
+    config: Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    options: &DialOptions,
+) -> Result<TlsStream<TcpStream>, TransportError> {
+    let dial_port = if port == 0 {
+        spl_core::DEFAULT_DIRECT_PORT
+    } else {
+        port
+    };
+    let tcp = socket_util::connect_tcp(host, dial_port, CONNECT_TIMEOUT, options).await?;
+    handshake_tls(TlsConnector::from(config), tcp, host, dial_port).await
 }
 
 /// Bound the TLS handshake the way every other stage of a dial is bounded.

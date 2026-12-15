@@ -24,8 +24,9 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::frame::{
     FLAG_CLOSE, FLAG_DATA, FLAG_OPEN, FLAG_PING, FLAG_PONG, FLAG_RESET, FLAG_WINDOW, Frame,
-    FrameDecoder, FrameError, FrameViolation, MAX_PAYLOAD, RECOMMENDED_CHUNK,
-    RESET_FLOW_CONTROL_ERROR, RESET_PROTOCOL_ERROR, flags_valid,
+    FrameDecoder, FrameError, FrameViolation, MAX_PAYLOAD, RECOMMENDED_CHUNK, RESET_CANCEL,
+    RESET_FLOW_CONTROL_ERROR, RESET_INTERNAL_ERROR, RESET_PROTOCOL_ERROR,
+    RESET_STREAM_LIMIT_EXCEEDED, RESET_UNSPECIFIED, flags_valid,
 };
 use crate::http::{self, ChunkedDecoder, HttpError, HttpResponse};
 use thiserror::Error;
@@ -165,9 +166,9 @@ pub struct WindowedUpload {
     head: Vec<u8>,
     head_offset: usize,
     body: VecDeque<u8>,
-    declared_body_len: usize,
-    fed_body_len: usize,
-    emitted_body_len: usize,
+    declared_body_len: u64,
+    fed_body_len: u64,
+    emitted_body_len: u64,
     /// Bytes of DATA payload we may still send before waiting for a grant.
     send_credit: usize,
     opened: bool,
@@ -176,13 +177,15 @@ pub struct WindowedUpload {
 
 impl WindowedUpload {
     /// Begin uploading a nonempty HTTP request head and a body of the declared
-    /// length on `stream_id`.
-    pub fn new(stream_id: u32, request_head: &[u8], declared_body_len: usize) -> Self {
+    /// `u64` length on `stream_id`.
+    pub fn new_u64(stream_id: u32, request_head: &[u8], declared_body_len: u64) -> Self {
+        let cap = usize::try_from(declared_body_len.min(UPLOAD_BODY_STAGE_CAPACITY as u64))
+            .unwrap_or(UPLOAD_BODY_STAGE_CAPACITY);
         Self {
             stream_id,
             head: request_head.to_vec(),
             head_offset: 0,
-            body: VecDeque::with_capacity(declared_body_len.min(UPLOAD_BODY_STAGE_CAPACITY)),
+            body: VecDeque::with_capacity(cap),
             declared_body_len,
             fed_body_len: 0,
             emitted_body_len: 0,
@@ -192,12 +195,18 @@ impl WindowedUpload {
         }
     }
 
+    /// Begin uploading a nonempty HTTP request head and a body of the declared
+    /// length on `stream_id`.
+    pub fn new(stream_id: u32, request_head: &[u8], declared_body_len: usize) -> Self {
+        Self::new_u64(stream_id, request_head, declared_body_len as u64)
+    }
+
     /// Return the number of body bytes that can be fed without exceeding either
     /// the fixed stage bound or the declared body length.
     pub fn body_capacity(&self) -> usize {
         let stage_capacity = UPLOAD_BODY_STAGE_CAPACITY - self.body.len();
         let declared_remaining = self.declared_body_len - self.fed_body_len;
-        stage_capacity.min(declared_remaining)
+        stage_capacity.min(usize::try_from(declared_remaining).unwrap_or(usize::MAX))
     }
 
     /// Feed body bytes into the bounded upload stage.
@@ -211,19 +220,24 @@ impl WindowedUpload {
     /// unchanged.
     pub fn feed_body(&mut self, bytes: &[u8]) -> Result<(), UploadBodyError> {
         let declared_remaining = self.declared_body_len - self.fed_body_len;
-        if bytes.len() > declared_remaining {
+        if (bytes.len() as u64) > declared_remaining {
             return Err(UploadBodyError::DeclaredLengthExceeded);
         }
         if bytes.len() > UPLOAD_BODY_STAGE_CAPACITY - self.body.len() {
             return Err(UploadBodyError::StageCapacityExceeded);
         }
         self.body.extend(bytes);
-        self.fed_body_len += bytes.len();
+        self.fed_body_len += bytes.len() as u64;
         Ok(())
     }
 
     /// Return the cumulative number of request-body bytes emitted in DATA frames.
     pub fn emitted_body_len(&self) -> usize {
+        usize::try_from(self.emitted_body_len).unwrap_or(usize::MAX)
+    }
+
+    /// Return the cumulative number of request-body bytes emitted in DATA frames as `u64`.
+    pub fn emitted_body_len_u64(&self) -> u64 {
         self.emitted_body_len
     }
 
@@ -279,7 +293,7 @@ impl WindowedUpload {
                 chunk
             } else {
                 let chunk = self.body.drain(..n).collect();
-                self.emitted_body_len += n;
+                self.emitted_body_len += n as u64;
                 chunk
             };
             let flags = if self.opened {
@@ -345,6 +359,68 @@ pub struct HttpHead {
     pub status: u16,
     /// Response headers with normalized names.
     pub headers: Vec<(String, String)>,
+}
+
+/// Full wire reset reason carried by a peer `FLAG_RESET` frame, distinguishing
+/// stream-limit refusals (`0x03`), internal errors (`0x04`), and cancellation
+/// (`0x05`) without altering [`ResetReason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerResetReason {
+    /// Peer framing violated the mux protocol (`0x01`).
+    ProtocolError,
+    /// Peer DATA exceeded receive credit (`0x02`).
+    FlowControlError,
+    /// Peer rejected the stream due to its concurrent stream limit (`0x03`).
+    StreamLimitExceeded,
+    /// Peer encountered an internal failure (`0x04`).
+    InternalError,
+    /// Peer cancelled the stream (`0x05`).
+    Cancel,
+    /// Unrecognized or omitted reset reason byte.
+    Unspecified(u8),
+}
+
+impl PeerResetReason {
+    /// Decode a wire `FLAG_RESET` payload into its specific peer reset reason.
+    #[must_use]
+    pub fn from_payload(payload: &[u8]) -> Self {
+        match payload.first().copied() {
+            Some(RESET_PROTOCOL_ERROR) => Self::ProtocolError,
+            Some(RESET_FLOW_CONTROL_ERROR) => Self::FlowControlError,
+            Some(RESET_STREAM_LIMIT_EXCEEDED) => Self::StreamLimitExceeded,
+            Some(RESET_INTERNAL_ERROR) => Self::InternalError,
+            Some(RESET_CANCEL) => Self::Cancel,
+            Some(other) => Self::Unspecified(other),
+            None => Self::Unspecified(RESET_UNSPECIFIED),
+        }
+    }
+
+    /// Stable machine-readable token for diagnostics and FFI boundaries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProtocolError => "protocol_error",
+            Self::FlowControlError => "flow_control_error",
+            Self::StreamLimitExceeded => "stream_limit_exceeded",
+            Self::InternalError => "internal_error",
+            Self::Cancel => "cancel",
+            Self::Unspecified(_) => "unspecified",
+        }
+    }
+}
+
+/// Output produced by [`CarrierDemux::feed_with_meta`], pairing [`DemuxOutput`]
+/// with metadata captured before closed/reset streams are removed.
+#[derive(Debug, Default)]
+pub struct DemuxOutputWithMeta {
+    /// Standard carrier demux output.
+    pub output: DemuxOutput,
+    /// HTTP status reason phrases paired in order with `StreamItem::Head` events.
+    pub head_reasons: Vec<(u32, String)>,
+    /// Chunked HTTP trailers collected before stream close.
+    pub trailers: Vec<(u32, Vec<(String, String)>)>,
+    /// Full wire peer reset reasons captured on inbound `FLAG_RESET` frames.
+    pub peer_resets: Vec<(u32, PeerResetReason)>,
 }
 
 /// Reason carried by a terminal stream reset event.
@@ -551,6 +627,12 @@ impl ResponseAssembler {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterimMode {
+    Disabled,
+    Enabled { awaiting_post_interim: bool },
+}
+
 /// Decoder-free HTTP response stream assembler.
 ///
 /// This owns the response-head, body, and chunked-transfer state for one mux
@@ -558,11 +640,13 @@ impl ResponseAssembler {
 pub struct HttpStreamAssembler {
     head_buf: Vec<u8>,
     head_emitted: bool,
+    interim_mode: InterimMode,
+    interim_buf: Vec<u8>,
+    interim_wire_pending: u64,
+    head_reasons: Vec<String>,
     chunked: bool,
     chunked_decoder: ChunkedDecoder,
     /// Chunked body wire bytes waiting for the decoder to emit a Body item.
-    /// A single chunk larger than [`INITIAL_WINDOW`] therefore stalls at zero
-    /// send credit; peer chunk sizes must fit within the receive window.
     pending_body_wire: u64,
     closed: bool,
 }
@@ -579,14 +663,71 @@ pub struct AssemblerOutput {
 impl HttpStreamAssembler {
     /// Construct an empty response stream assembler.
     pub fn new() -> Self {
+        Self::with_interim_mode(false)
+    }
+
+    /// Construct a streaming-session response assembler that parses a final
+    /// `HTTP/1.x` head following an interim `1xx` response while still failing
+    /// closed on non-HTTP stray bytes after `1xx`/`204`/`304`.
+    pub fn new_streaming_session() -> Self {
+        Self::with_interim_mode(true)
+    }
+
+    fn with_interim_mode(allow_interim_then_final: bool) -> Self {
         Self {
             head_buf: Vec::new(),
             head_emitted: false,
+            interim_mode: if allow_interim_then_final {
+                InterimMode::Enabled {
+                    awaiting_post_interim: false,
+                }
+            } else {
+                InterimMode::Disabled
+            },
+            interim_buf: Vec::new(),
+            interim_wire_pending: 0,
+            head_reasons: Vec::new(),
             chunked: false,
-            chunked_decoder: ChunkedDecoder::new(),
+            chunked_decoder: if allow_interim_then_final {
+                ChunkedDecoder::new_streaming()
+            } else {
+                ChunkedDecoder::new()
+            },
             pending_body_wire: 0,
             closed: false,
         }
+    }
+
+    /// Drain HTTP status reason phrases captured from emitted heads in order.
+    pub fn take_head_reasons(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.head_reasons)
+    }
+
+    /// Take any parsed chunked trailers captured after the terminal chunk.
+    pub fn take_trailers(&mut self) -> Vec<(String, String)> {
+        self.chunked_decoder.take_trailers()
+    }
+
+    /// If a streaming-session assembler buffered partial non-empty bytes after
+    /// an interim `1xx` head before `CLOSE` arrived without completing a final
+    /// HTTP head, drain them as a stray body event so callers fail closed.
+    pub fn take_unterminated_interim(&mut self) -> Option<StreamEvent> {
+        let InterimMode::Enabled {
+            awaiting_post_interim,
+        } = &mut self.interim_mode
+        else {
+            return None;
+        };
+        if !*awaiting_post_interim || self.interim_buf.is_empty() {
+            return None;
+        }
+        *awaiting_post_interim = false;
+        let stray = std::mem::take(&mut self.interim_buf);
+        let wire_cost = std::mem::take(&mut self.interim_wire_pending);
+        Some(StreamEvent {
+            item: StreamItem::Body(stray),
+            wire_cost,
+        })
     }
 
     /// Feed one DATA payload into the HTTP response state machine.
@@ -611,7 +752,7 @@ impl HttpStreamAssembler {
                 out.auto_consumed = payload.len() as u64;
                 return Ok(out);
             };
-            let (status, headers) = http::parse_head(&self.head_buf[..split])?;
+            let (status, reason, headers) = http::parse_head_with_reason(&self.head_buf[..split])?;
             self.chunked = http::status_permits_body(status)
                 && headers
                     .iter()
@@ -619,6 +760,7 @@ impl HttpStreamAssembler {
                     .map(|(_, v)| v.eq_ignore_ascii_case("chunked"))
                     .unwrap_or(false);
             self.head_emitted = true;
+            self.head_reasons.push(reason);
             out.events
                 .push(StreamEvent::uncosted(StreamItem::Head(HttpHead {
                     status,
@@ -629,16 +771,115 @@ impl HttpStreamAssembler {
             out.auto_consumed = body_start
                 .saturating_sub(previous_head_len)
                 .min(payload.len()) as u64;
-            let body = self.head_buf[body_start..].to_vec();
+            let tail = self.head_buf[body_start..].to_vec();
             self.head_buf.clear();
-            if !body.is_empty() {
-                self.feed_body(&body, &mut out)?;
+            if let InterimMode::Enabled {
+                awaiting_post_interim,
+            } = &mut self.interim_mode
+                && (100..=199).contains(&status)
+            {
+                *awaiting_post_interim = true;
+                if !tail.is_empty() {
+                    self.feed_post_interim(&tail, &mut out)?;
+                }
+            } else if !tail.is_empty() {
+                self.feed_body(&tail, &mut out)?;
             }
+            return Ok(out);
+        }
+
+        if matches!(
+            self.interim_mode,
+            InterimMode::Enabled {
+                awaiting_post_interim: true
+            }
+        ) {
+            self.feed_post_interim(payload, &mut out)?;
             return Ok(out);
         }
 
         self.feed_body(payload, &mut out)?;
         Ok(out)
+    }
+
+    fn feed_post_interim(
+        &mut self,
+        payload: &[u8],
+        out: &mut AssemblerOutput,
+    ) -> Result<(), MuxError> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        self.interim_buf.extend_from_slice(payload);
+        self.interim_wire_pending += payload.len() as u64;
+        loop {
+            if self.interim_buf.is_empty() {
+                return Ok(());
+            }
+            let prefix_len = self.interim_buf.len().min(7);
+            if self.interim_buf[..prefix_len] != b"HTTP/1."[..prefix_len] {
+                if let InterimMode::Enabled {
+                    awaiting_post_interim,
+                } = &mut self.interim_mode
+                {
+                    *awaiting_post_interim = false;
+                }
+                let stray = std::mem::take(&mut self.interim_buf);
+                let wire_cost = std::mem::take(&mut self.interim_wire_pending);
+                out.events.push(StreamEvent {
+                    item: StreamItem::Body(stray),
+                    wire_cost,
+                });
+                return Ok(());
+            }
+            let Some(split) = http::find_subsequence(&self.interim_buf, b"\r\n\r\n") else {
+                if self.interim_buf.len() > crate::bridge::MAX_REQUEST_HEAD_BYTES {
+                    return Err(MuxError::CapExceeded);
+                }
+                return Ok(());
+            };
+            let (status, reason, headers) =
+                http::parse_head_with_reason(&self.interim_buf[..split])?;
+            let head_len = split + 4;
+            out.auto_consumed += head_len as u64;
+            self.interim_wire_pending = self.interim_wire_pending.saturating_sub(head_len as u64);
+            self.head_reasons.push(reason);
+            out.events
+                .push(StreamEvent::uncosted(StreamItem::Head(HttpHead {
+                    status,
+                    headers,
+                })));
+            let remaining = self.interim_buf[head_len..].to_vec();
+            self.interim_buf.clear();
+            if (100..=199).contains(&status) {
+                self.interim_buf = remaining;
+                continue;
+            }
+            if let InterimMode::Enabled {
+                awaiting_post_interim,
+            } = &mut self.interim_mode
+            {
+                *awaiting_post_interim = false;
+            }
+            self.interim_wire_pending = 0;
+            self.chunked = http::status_permits_body(status)
+                && out
+                    .events
+                    .last()
+                    .and_then(|event| match &event.item {
+                        StreamItem::Head(head) => head
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k == "transfer-encoding")
+                            .map(|(_, v)| v.eq_ignore_ascii_case("chunked")),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+            if !remaining.is_empty() {
+                self.feed_body(&remaining, out)?;
+            }
+            return Ok(());
+        }
     }
 
     /// Mark the stream normally closed and return its terminal event.
@@ -688,6 +929,8 @@ impl HttpStreamAssembler {
                 item: StreamItem::Body(body),
                 wire_cost,
             });
+        } else if self.chunked && self.chunked_decoder.is_complete() && self.pending_body_wire > 0 {
+            out.auto_consumed += std::mem::take(&mut self.pending_body_wire);
         }
         Ok(())
     }
@@ -705,6 +948,7 @@ pub struct CarrierDemux {
     decoder: FrameDecoder,
     streams: HashMap<u32, CarrierStream>,
     fatal_violation: Option<FrameViolation>,
+    streaming_session: bool,
 }
 
 struct CarrierStream {
@@ -718,12 +962,26 @@ impl CarrierDemux {
         Self::default()
     }
 
+    /// Construct a persistent-carrier demultiplexer whose streams support
+    /// interim `1xx` heads followed by a final `HTTP/1.x` head.
+    pub fn new_streaming_session() -> Self {
+        Self {
+            streaming_session: true,
+            ..Self::default()
+        }
+    }
+
     /// Register a newly allocated logical stream.
     pub fn open_stream(&mut self, stream_id: u32) {
+        let assembler = if self.streaming_session {
+            HttpStreamAssembler::new_streaming_session()
+        } else {
+            HttpStreamAssembler::new()
+        };
         self.streams.insert(
             stream_id,
             CarrierStream {
-                assembler: HttpStreamAssembler::new(),
+                assembler,
                 recv_window: RecvWindow::new(),
             },
         );
@@ -761,6 +1019,23 @@ impl CarrierDemux {
     ///
     /// Panics only if an internally-known stream disappears between the
     /// preceding membership check and its same-pass state transition.
+    pub fn feed(&mut self, data: &[u8]) -> Result<DemuxOutput, MuxError> {
+        self.feed_with_meta(data).map(|with_meta| with_meta.output)
+    }
+
+    /// Decode and route carrier bytes across all registered streams, also
+    /// returning status reason phrases, chunked trailers, and full peer reset
+    /// reasons captured before closed or reset streams are removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MuxError`] for a fatal connection-level violation, malformed
+    /// frame, or failure to encode an originated control frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internally-known stream disappears between the
+    /// preceding membership check and its same-pass state transition.
     #[expect(
         clippy::expect_used,
         reason = "each expectation follows an explicit same-pass stream membership check"
@@ -773,12 +1048,13 @@ impl CarrierDemux {
         clippy::unnested_or_patterns,
         reason = "separate error arms document the two locally recoverable assembly failures"
     )]
-    pub fn feed(&mut self, data: &[u8]) -> Result<DemuxOutput, MuxError> {
+    pub fn feed_with_meta(&mut self, data: &[u8]) -> Result<DemuxOutputWithMeta, MuxError> {
         if let Some(violation) = self.fatal_violation {
             return Err(MuxError::Protocol(violation));
         }
         self.decoder.feed(data);
-        let mut out = DemuxOutput::default();
+        let mut meta = DemuxOutputWithMeta::default();
+        let out = &mut meta.output;
         for frame in self.decoder.drain()? {
             let stream_id = frame.stream_id;
             if stream_id == 0 {
@@ -799,27 +1075,29 @@ impl CarrierDemux {
             }
 
             if !flags_valid(frame.flags) {
-                self.reject_attributable(&frame, &mut out)?;
+                self.reject_attributable(&frame, out)?;
                 continue;
             }
             if frame.flags & FLAG_OPEN != 0 {
-                self.reject_attributable(&frame, &mut out)?;
+                self.reject_attributable(&frame, out)?;
                 continue;
             }
             if matches!(frame.flags, FLAG_PING | FLAG_PONG) {
-                self.reject_attributable(&frame, &mut out)?;
+                self.reject_attributable(&frame, out)?;
                 continue;
             }
 
             if !self.streams.contains_key(&stream_id) {
                 if frame.flags & FLAG_DATA != 0 || frame.flags == FLAG_WINDOW {
-                    self.reject_attributable(&frame, &mut out)?;
+                    self.reject_attributable(&frame, out)?;
                 }
                 continue;
             }
 
             if frame.flags == FLAG_RESET {
                 let reason = ResetReason::from_payload(&frame.payload);
+                meta.peer_resets
+                    .push((stream_id, PeerResetReason::from_payload(&frame.payload)));
                 let item = self
                     .streams
                     .get_mut(&stream_id)
@@ -833,12 +1111,18 @@ impl CarrierDemux {
                 continue;
             }
             if frame.flags == FLAG_CLOSE {
-                let item = self
+                let stream = self
                     .streams
                     .get_mut(&stream_id)
-                    .expect("known stream exists")
-                    .assembler
-                    .close();
+                    .expect("known stream exists");
+                if let Some(stray) = stream.assembler.take_unterminated_interim() {
+                    out.stream_events.push((stream_id, stray));
+                }
+                let trailers = stream.assembler.take_trailers();
+                if !trailers.is_empty() {
+                    meta.trailers.push((stream_id, trailers));
+                }
+                let item = stream.assembler.close();
                 remove_emitted_windows(&mut out.emit_frames, stream_id);
                 out.stream_events
                     .push((stream_id, StreamEvent::uncosted(item)));
@@ -887,25 +1171,36 @@ impl CarrierDemux {
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(grant) = self
+                let stream = self
                     .streams
                     .get_mut(&stream_id)
-                    .expect("known stream exists after successful assembly")
-                    .recv_window
-                    .consume(assembled.auto_consumed)
-                {
+                    .expect("known stream exists after successful assembly");
+                for reason in stream.assembler.take_head_reasons() {
+                    meta.head_reasons.push((stream_id, reason));
+                }
+                let trailers = stream.assembler.take_trailers();
+                if !trailers.is_empty() {
+                    meta.trailers.push((stream_id, trailers));
+                }
+                if let Some(grant) = stream.recv_window.consume(assembled.auto_consumed) {
                     out.emit_frames
                         .push(Frame::window(stream_id, grant).encode()?);
                 }
                 out.stream_events
                     .extend(assembled.events.into_iter().map(|event| (stream_id, event)));
                 if frame.flags == (FLAG_DATA | FLAG_CLOSE) {
-                    let item = self
+                    let stream = self
                         .streams
                         .get_mut(&stream_id)
-                        .expect("known stream exists after successful DATA")
-                        .assembler
-                        .close();
+                        .expect("known stream exists after successful DATA");
+                    if let Some(stray) = stream.assembler.take_unterminated_interim() {
+                        out.stream_events.push((stream_id, stray));
+                    }
+                    let trailers = stream.assembler.take_trailers();
+                    if !trailers.is_empty() {
+                        meta.trailers.push((stream_id, trailers));
+                    }
+                    let item = stream.assembler.close();
                     remove_emitted_windows(&mut out.emit_frames, stream_id);
                     out.stream_events
                         .push((stream_id, StreamEvent::uncosted(item)));
@@ -915,12 +1210,12 @@ impl CarrierDemux {
             }
             debug_assert_eq!(frame.flags, FLAG_WINDOW);
             let Some(credit) = frame.window_credit() else {
-                self.reject_attributable(&frame, &mut out)?;
+                self.reject_attributable(&frame, out)?;
                 continue;
             };
             out.window_grants.push((stream_id, credit));
         }
-        Ok(out)
+        Ok(meta)
     }
 
     fn reject_attributable(
@@ -2144,6 +2439,150 @@ mod tests {
                 item: StreamItem::Body(b"hello".to_vec()),
                 wire_cost: 15,
             }]
+        );
+    }
+
+    #[test]
+    fn peer_reset_reason_distinguishes_stream_limit_without_changing_legacy_reset_reason() {
+        assert_eq!(ResetReason::from_payload(&[0x03]), ResetReason::Unspecified);
+        assert_eq!(
+            PeerResetReason::from_payload(&[0x03]),
+            PeerResetReason::StreamLimitExceeded
+        );
+        assert_eq!(
+            PeerResetReason::from_payload(&[RESET_CANCEL]),
+            PeerResetReason::Cancel
+        );
+        assert_eq!(
+            PeerResetReason::from_payload(&[RESET_FLOW_CONTROL_ERROR]),
+            PeerResetReason::FlowControlError
+        );
+        assert_eq!(
+            PeerResetReason::from_payload(&[RESET_PROTOCOL_ERROR]),
+            PeerResetReason::ProtocolError
+        );
+        assert_eq!(
+            PeerResetReason::from_payload(&[RESET_INTERNAL_ERROR]),
+            PeerResetReason::InternalError
+        );
+        assert_eq!(
+            PeerResetReason::from_payload(&[0x7f]),
+            PeerResetReason::Unspecified(0x7f)
+        );
+    }
+
+    #[test]
+    fn windowed_upload_u64_tracks_emitted_len_and_completes() {
+        let mut up = WindowedUpload::new_u64(1, b"PUT /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n", 5);
+        assert_eq!(up.emitted_body_len_u64(), 0);
+        up.feed_body(b"hello").unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = up.poll_send().unwrap() {
+            frames.push(frame);
+        }
+        assert!(!frames.is_empty());
+        assert_eq!(up.emitted_body_len_u64(), 5);
+        assert!(up.is_done());
+    }
+
+    #[test]
+    fn streaming_session_demux_handles_interim_103_then_200_with_trailers_in_single_frame() {
+        let mut demux = CarrierDemux::new_streaming_session();
+        demux.open_stream(1);
+        let wire_resp = concat!(
+            "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n",
+            "HTTP/1.1 200 Custom OK\r\nTransfer-Encoding: chunked\r\nDate: Mon, 14 Dec 2026 00:00:00 GMT\r\nAge: 5\r\n\r\n",
+            "5\r\nhello\r\n0\r\nX-Digest: abc\r\n\r\n"
+        );
+        let frame = Frame::new(1, FLAG_DATA | FLAG_CLOSE, wire_resp.as_bytes().to_vec());
+        let out = demux.feed_with_meta(&frame.encode().unwrap()).unwrap();
+        assert_eq!(out.head_reasons.len(), 2);
+        assert_eq!(out.head_reasons[0], (1, "Early Hints".to_string()));
+        assert_eq!(out.head_reasons[1], (1, "Custom OK".to_string()));
+        assert_eq!(
+            out.trailers,
+            vec![(1, vec![("x-digest".to_string(), "abc".to_string())])]
+        );
+        let statuses: Vec<u16> = out
+            .output
+            .stream_events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.item {
+                StreamItem::Head(h) => Some(h.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, vec![103, 200]);
+        let bodies: Vec<Vec<u8>> = out
+            .output
+            .stream_events
+            .iter()
+            .filter_map(|(_, ev)| match &ev.item {
+                StreamItem::Body(b) => Some(b.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bodies, vec![b"hello".to_vec()]);
+        assert!(
+            out.output
+                .stream_events
+                .iter()
+                .any(|(_, ev)| ev.item == StreamItem::End(StreamEnd::Close))
+        );
+    }
+
+    #[test]
+    fn streaming_session_demux_surfaces_stray_bytes_and_unterminated_prefix_after_103() {
+        // Non-HTTP stray bytes after 103 must emit as Body so callers fail closed.
+        let mut demux = CarrierDemux::new_streaming_session();
+        demux.open_stream(1);
+        let frame = Frame::new(
+            1,
+            FLAG_DATA | FLAG_CLOSE,
+            b"HTTP/1.1 103 Early Hints\r\n\r\n5\r\n".to_vec(),
+        );
+        let out = demux.feed_with_meta(&frame.encode().unwrap()).unwrap();
+        assert!(
+            out.output
+                .stream_events
+                .iter()
+                .any(|(_, ev)| ev.item == StreamItem::Body(b"5\r\n".to_vec()))
+        );
+
+        // Partial "HTT" prefix followed by CLOSE must also emit as stray Body so callers fail closed.
+        let mut demux2 = CarrierDemux::new_streaming_session();
+        demux2.open_stream(3);
+        let f1 = Frame::new(
+            3,
+            FLAG_DATA,
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTT".to_vec(),
+        );
+        let o1 = demux2.feed_with_meta(&f1.encode().unwrap()).unwrap();
+        assert!(
+            o1.output
+                .stream_events
+                .iter()
+                .all(|(_, ev)| !matches!(ev.item, StreamItem::Body(_)))
+        );
+        let f2 = Frame::new(3, FLAG_CLOSE, Vec::new());
+        let o2 = demux2.feed_with_meta(&f2.encode().unwrap()).unwrap();
+        assert!(
+            o2.output
+                .stream_events
+                .iter()
+                .any(|(_, ev)| ev.item == StreamItem::Body(b"HTT".to_vec()))
+        );
+    }
+
+    #[test]
+    fn streaming_session_demux_captures_peer_reset_reason_0x03() {
+        let mut demux = CarrierDemux::new_streaming_session();
+        demux.open_stream(1);
+        let frame = Frame::new(1, FLAG_RESET, vec![0x03]);
+        let out = demux.feed_with_meta(&frame.encode().unwrap()).unwrap();
+        assert_eq!(
+            out.peer_resets,
+            vec![(1, PeerResetReason::StreamLimitExceeded)]
         );
     }
 }

@@ -20,6 +20,7 @@
 //! every other in-flight dial is cancelled before any request byte is written.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,11 +32,15 @@ use spl_core::pairlink::{self, Endpoint, ParsedPairLink};
 use spl_core::{PAIR_PATH, PairRequest, PairResponse, ca};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::connection::{RefusalNaming, dial_tls, run_request_over_stream_with_options};
+use crate::connection::{
+    RefusalNaming, dial_tls, dial_tls_with_options, run_request_over_stream_with_options,
+};
 use crate::credential::{Credential, EndpointAddr, GeneratedKey, generate_csr};
 use crate::relay_pairing;
-use crate::{TransportError, spki_pin, tls};
+use crate::socket_util::DialOptions;
+use crate::{TransportError, spki_pin, tls, tls_alert_code, transport_error_code};
 
 /// How long one direct-pairing dial runs alone before the next candidate starts
 /// beside it. A journal that answers sooner is the only connection this pairing
@@ -362,6 +367,369 @@ async fn race_direct_dials(
     Err(chosen.expect("a non-empty endpoint list always records a preparation error"))
 }
 
+/// One direct-pairing candidate with an optional per-candidate interface index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPairCandidate {
+    /// Candidate host and port.
+    pub endpoint: Endpoint,
+    /// Optional OS interface index to pin this candidate's TCP socket to.
+    pub bind_ifindex: Option<NonZeroU32>,
+}
+
+/// Outcome recorded for one non-cancelled direct-pairing candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPairCandidateOutcome {
+    /// Zero-based caller index in the supplied candidate slice.
+    pub ordinal: usize,
+    /// Candidate host.
+    pub host: String,
+    /// Candidate port.
+    pub port: u16,
+    /// Whether this candidate established the winning connection.
+    pub succeeded: bool,
+    /// Secret-free diagnostic code when the candidate failed.
+    pub error_code: Option<String>,
+    /// Raw TLS alert code when observed, excluding `close_notify`.
+    pub alert_code: Option<u8>,
+    /// Claimed journal ID when an unknown journal answered at this candidate.
+    pub unknown_journal_jid: Option<String>,
+}
+
+/// Successful direct-pairing result with winning endpoint and candidate outcomes.
+pub struct DirectPairReport {
+    /// Verified signed device credential.
+    pub credential: Credential,
+    /// Candidate endpoint that answered the pairing request.
+    pub winning_endpoint: Endpoint,
+    /// HTTP status returned by the journal's pairing endpoint.
+    pub pair_status: u16,
+    /// Non-cancelled per-candidate outcomes in caller order.
+    pub outcomes: Vec<DirectPairCandidateOutcome>,
+    /// Reason `relay_access` was stripped from the credential under `strict_https`, if any.
+    pub relay_access_rejected: Option<String>,
+}
+
+impl std::fmt::Debug for DirectPairReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectPairReport")
+            .field("instance_id", &self.credential.instance_id)
+            .field("winning_endpoint", &self.winning_endpoint)
+            .field("pair_status", &self.pair_status)
+            .field("outcomes", &self.outcomes)
+            .field("relay_access_rejected", &self.relay_access_rejected)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure envelope for [`pair_with_report`].
+#[derive(Debug)]
+pub struct DirectPairFailure {
+    /// Underlying transport error.
+    pub error: TransportError,
+    /// HTTP rejection status from the journal, when applicable.
+    pub http_status: Option<u16>,
+    /// Raw TLS alert code (for example `116` on `PairWindowClosed`), when observed.
+    pub alert_code: Option<u8>,
+    /// Whether the failure indicates the journal's pairing window is closed.
+    pub window_closed: bool,
+    /// Non-cancelled per-candidate outcomes in caller order.
+    pub outcomes: Vec<DirectPairCandidateOutcome>,
+}
+
+/// Pair directly against `candidates`, returning full per-candidate outcomes,
+/// winning endpoint, and strict-HTTPS relay-access validation details.
+///
+/// # Errors
+///
+/// Returns [`DirectPairFailure`] with structured status/alert/window-closed
+/// metadata and every non-cancelled candidate outcome in caller order.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "direct pairing report exposes explicit policy knobs and candidate race bookkeeping in one auditable flow"
+)]
+pub async fn pair_with_report(
+    candidates: &[DirectPairCandidate],
+    nonce_hex: &str,
+    ca_fp_prefix: &[u8],
+    device_label: &str,
+    additional_fields: &serde_json::Map<String, serde_json::Value>,
+    stagger: Duration,
+    strict_https: bool,
+    base_options: &DialOptions,
+) -> Result<DirectPairReport, DirectPairFailure> {
+    if candidates.is_empty() {
+        return Err(DirectPairFailure {
+            error: TransportError::NoEndpoint,
+            http_status: None,
+            alert_code: None,
+            window_closed: false,
+            outcomes: Vec::new(),
+        });
+    }
+    let config =
+        Arc::new(
+            tls::pairing_config(ca_fp_prefix).map_err(|error| DirectPairFailure {
+                error,
+                http_status: None,
+                alert_code: None,
+                window_closed: false,
+                outcomes: Vec::new(),
+            })?,
+        );
+    let path = Zeroizing::new(format!("{PAIR_PATH}?token={nonce_hex}"));
+    let generated = generate_csr(device_label).map_err(|error| DirectPairFailure {
+        error,
+        http_status: None,
+        alert_code: None,
+        window_closed: false,
+        outcomes: Vec::new(),
+    })?;
+    let request = build_pair_request(generated.csr_pem.clone(), device_label, additional_fields)
+        .map_err(|error| DirectPairFailure {
+            error,
+            http_status: None,
+            alert_code: None,
+            window_closed: false,
+            outcomes: Vec::new(),
+        })?;
+    let body = Zeroizing::new(
+        serde_json::to_vec(&request).map_err(|error| DirectPairFailure {
+            error: TransportError::Json(error),
+            http_status: None,
+            alert_code: None,
+            window_closed: false,
+            outcomes: Vec::new(),
+        })?,
+    );
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_index: usize = 0;
+    let mut failures: Vec<(usize, TransportError)> = Vec::with_capacity(candidates.len());
+    let mut outcomes: Vec<DirectPairCandidateOutcome> = Vec::with_capacity(candidates.len());
+    let stagger_sleep = tokio::time::sleep(stagger);
+    tokio::pin!(stagger_sleep);
+    let mut stagger_armed = false;
+
+    let start_next = |next_index: &mut usize,
+                      in_flight: &mut FuturesUnordered<_>,
+                      stagger_sleep: &mut Pin<&mut tokio::time::Sleep>,
+                      stagger_armed: &mut bool| {
+        if *next_index >= candidates.len() {
+            *stagger_armed = false;
+            return;
+        }
+        let index = *next_index;
+        *next_index += 1;
+        let candidate = &candidates[index];
+        let host = candidate.endpoint.host.clone();
+        let port = candidate.endpoint.port;
+        let dial_options = DialOptions {
+            bind_ifindex: candidate.bind_ifindex.or(base_options.bind_ifindex),
+            resolver: base_options.resolver.clone(),
+        };
+        let cfg = config.clone();
+        in_flight.push(async move {
+            let res = dial_tls_with_options(cfg, &host, port, &dial_options).await;
+            (index, res)
+        });
+        if *next_index < candidates.len() {
+            stagger_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + stagger);
+            *stagger_armed = true;
+        } else {
+            *stagger_armed = false;
+        }
+    };
+
+    start_next(
+        &mut next_index,
+        &mut in_flight,
+        &mut stagger_sleep,
+        &mut stagger_armed,
+    );
+
+    let mut winner: Option<(usize, TlsStream<TcpStream>)> = None;
+    while !in_flight.is_empty() {
+        tokio::select! {
+            biased;
+            maybe = in_flight.next() => {
+                let Some((index, result)) = maybe else {
+                    break;
+                };
+                let candidate = &candidates[index];
+                match result {
+                    Ok(stream) => {
+                        outcomes.push(DirectPairCandidateOutcome {
+                            ordinal: index,
+                            host: candidate.endpoint.host.clone(),
+                            port: candidate.endpoint.port,
+                            succeeded: true,
+                            error_code: None,
+                            alert_code: None,
+                            unknown_journal_jid: None,
+                        });
+                        winner = Some((index, stream));
+                        break;
+                    }
+                    Err(err) => {
+                        let alert_code = extract_transport_alert_code(&err);
+                        let unknown_journal_jid = match &err {
+                            TransportError::UnknownJournal(unknown) => unknown.jid.clone(),
+                            _ => None,
+                        };
+                        outcomes.push(DirectPairCandidateOutcome {
+                            ordinal: index,
+                            host: candidate.endpoint.host.clone(),
+                            port: candidate.endpoint.port,
+                            succeeded: false,
+                            error_code: Some(transport_error_code(&err)),
+                            alert_code,
+                            unknown_journal_jid,
+                        });
+                        if matches!(err, TransportError::PairWindowClosed) {
+                            outcomes.sort_by_key(|o| o.ordinal);
+                            return Err(DirectPairFailure {
+                                error: err,
+                                http_status: None,
+                                alert_code: Some(116),
+                                window_closed: true,
+                                outcomes,
+                            });
+                        }
+                        failures.push((index, err));
+                        if in_flight.is_empty() || index + 1 == next_index {
+                            start_next(
+                                &mut next_index,
+                                &mut in_flight,
+                                &mut stagger_sleep,
+                                &mut stagger_armed,
+                            );
+                        }
+                    }
+                }
+            }
+            () = &mut stagger_sleep, if stagger_armed => {
+                stagger_armed = false;
+                start_next(
+                    &mut next_index,
+                    &mut in_flight,
+                    &mut stagger_sleep,
+                    &mut stagger_armed,
+                );
+            }
+        }
+    }
+    drop(in_flight);
+    outcomes.sort_by_key(|o| o.ordinal);
+
+    let Some((winner_index, stream)) = winner else {
+        failures.sort_by_key(|(index, _)| *index);
+        let mut chosen: Option<TransportError> = None;
+        for (_, err) in failures {
+            chosen = Some(crate::prefer_refusal(chosen, err));
+        }
+        let error = chosen.unwrap_or(TransportError::NoEndpoint);
+        let alert_code = extract_transport_alert_code(&error);
+        let window_closed = matches!(error, TransportError::PairWindowClosed);
+        return Err(DirectPairFailure {
+            error,
+            http_status: None,
+            alert_code,
+            window_closed,
+            outcomes,
+        });
+    };
+
+    let write_initiated = std::sync::atomic::AtomicBool::new(false);
+    let response = match run_request_over_stream_with_options(
+        stream,
+        "POST",
+        &path,
+        &headers,
+        &body,
+        spl_core::mux::MAX_ASSEMBLED_BYTES,
+        None,
+        &write_initiated,
+        RefusalNaming::DirectPairingWindowClosed,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            let alert_code = extract_transport_alert_code(&error);
+            let http_status = match &error {
+                TransportError::Rejected { status, .. } => Some(*status),
+                _ => None,
+            };
+            let window_closed = matches!(
+                error,
+                TransportError::PairWindowClosed | TransportError::Rejected { status: 410, .. }
+            ) || alert_code == Some(116);
+            return Err(DirectPairFailure {
+                error,
+                http_status,
+                alert_code,
+                window_closed,
+                outcomes,
+            });
+        }
+    };
+
+    let pair_status = response.status;
+    let raw_window_closed = raw_response_indicates_window_closed(pair_status, &response.body);
+    let all_endpoints: Vec<Endpoint> = candidates.iter().map(|c| c.endpoint.clone()).collect();
+    match credential_from_direct_pair_response_with_policy(
+        response,
+        generated,
+        ca_fp_prefix,
+        &all_endpoints,
+        strict_https,
+    ) {
+        Ok((credential, relay_access_rejected)) => Ok(DirectPairReport {
+            credential,
+            winning_endpoint: candidates[winner_index].endpoint.clone(),
+            pair_status,
+            outcomes,
+            relay_access_rejected,
+        }),
+        Err(error) => {
+            let http_status = match &error {
+                TransportError::Rejected { status, .. } => Some(*status),
+                _ => None,
+            };
+            Err(DirectPairFailure {
+                error,
+                http_status,
+                alert_code: None,
+                window_closed: raw_window_closed,
+                outcomes,
+            })
+        }
+    }
+}
+
+/// Check an unredacted HTTP pairing rejection status and body for the
+/// journal's "pairing window closed" refusal before hashing and zeroizing.
+pub(crate) fn raw_response_indicates_window_closed(status: u16, body: &[u8]) -> bool {
+    status == 410
+        || (status == 403
+            && std::str::from_utf8(body)
+                .is_ok_and(|s| s.to_ascii_lowercase().contains("pairing window closed")))
+}
+
+fn extract_transport_alert_code(error: &TransportError) -> Option<u8> {
+    match error {
+        TransportError::PairWindowClosed => Some(116),
+        TransportError::TlsAccessDenied => Some(49),
+        TransportError::TlsCertificateUnknown => Some(46),
+        TransportError::Io(io_err) => tls_alert_code(io_err),
+        _ => None,
+    }
+}
+
 /// Parse a `https://go.solstone.app/p#…` pair-link and pair against it.
 ///
 /// # Errors
@@ -524,26 +892,63 @@ fn verify_instance_binds_pinned_ca(
     Ok(())
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the pairing response is consumed into the resulting credential after verification"
-)]
 fn credential_from_direct_pair_response(
     response: HttpResponse,
     generated: GeneratedKey,
     ca_fp_prefix: &[u8],
     all_endpoints: &[Endpoint],
 ) -> Result<Credential, TransportError> {
+    credential_from_direct_pair_response_with_policy(
+        response,
+        generated,
+        ca_fp_prefix,
+        all_endpoints,
+        false,
+    )
+    .map(|(cred, _)| cred)
+}
+
+struct PairScrubber(Option<PairResponse>);
+
+impl Drop for PairScrubber {
+    fn drop(&mut self) {
+        if let Some(pair) = self.0.as_mut() {
+            if let Some(attestation) = pair.home_attestation.as_mut() {
+                attestation.zeroize();
+            }
+            if let Some(raw) = pair.relay_access.as_mut() {
+                crate::relay_pairing::wipe_json_value(raw);
+            }
+        }
+    }
+}
+
+fn credential_from_direct_pair_response_with_policy(
+    mut response: HttpResponse,
+    mut generated: GeneratedKey,
+    ca_fp_prefix: &[u8],
+    all_endpoints: &[Endpoint],
+    strict_https: bool,
+) -> Result<(Credential, Option<String>), TransportError> {
     if !response.is_success() {
+        let summary = summarize_rejection_body(&response.body);
+        response.body.zeroize();
         return Err(TransportError::Rejected {
             status: response.status,
-            body: summarize_rejection_body(&response.body),
+            body: summary,
         });
     }
 
-    let pair: PairResponse = serde_json::from_slice(&response.body)
-        .map_err(|_| TransportError::Pairing("pair response malformed".into()))?;
-    verify_instance_binds_pinned_ca(&pair, ca_fp_prefix)?;
+    let parsed = serde_json::from_slice::<PairResponse>(&response.body);
+    response.body.zeroize();
+    let mut pair_guard =
+        PairScrubber(Some(parsed.map_err(|_| {
+            TransportError::Pairing("pair response malformed".into())
+        })?));
+    let Some(pair) = pair_guard.0.as_mut() else {
+        return Err(TransportError::Pairing("pair response malformed".into()));
+    };
+    verify_instance_binds_pinned_ca(pair, ca_fp_prefix)?;
     let cert_der = tls::parse_certs(&pair.client_cert)?
         .into_iter()
         .next()
@@ -557,19 +962,51 @@ fn credential_from_direct_pair_response(
     }
     verify_client_cert_key_binding(cert_der.as_ref(), &generated.public_key_spki_der)?;
 
+    let mut relay_access_rejected = None;
     let access = pair.relay_access.as_ref().and_then(|raw| {
-        let access: spl_core::relay_access::RelayAccess =
-            serde_json::from_value(raw.clone()).ok()?;
-        crate::relay_http::validate_relay_origin(&access.relay_origin).ok()?;
-        let claims = access.claims(&pair.instance_id, crate::relay_pairing::unix_now())?;
-        Some((
-            access.relay_origin.clone(),
-            access.device_token.clone(),
-            claims.exp,
-        ))
+        if strict_https
+            && let Some(origin) = raw.get("relay_origin").and_then(|v| v.as_str())
+            && spl_core::pairlink::canonicalize_strict_https_origin(origin).is_err()
+        {
+            relay_access_rejected = Some("non_https_relay_origin".to_string());
+            return None;
+        }
+        let mut access: spl_core::relay_access::RelayAccess =
+            serde::Deserialize::deserialize(raw).ok()?;
+        let device_token = Zeroizing::new(std::mem::take(&mut access.device_token));
+        let normalized_origin = if strict_https {
+            if let Ok(canonical) =
+                spl_core::pairlink::canonicalize_strict_https_origin(&access.relay_origin)
+            {
+                canonical
+            } else {
+                relay_access_rejected = Some("non_https_relay_origin".to_string());
+                return None;
+            }
+        } else {
+            crate::relay_http::validate_relay_origin(&access.relay_origin).ok()?;
+            access.relay_origin.clone()
+        };
+        access.device_token.clone_from(&device_token);
+        let claims = access.claims(&pair.instance_id, crate::relay_pairing::unix_now());
+        access.device_token.zeroize();
+        let claims = claims?;
+        Some((normalized_origin, device_token, claims.exp))
     });
-    Ok(Credential {
-        client_key_pem: generated.key_pem,
+    if let Some(raw) = pair.relay_access.as_mut() {
+        crate::relay_pairing::wipe_json_value(raw);
+    }
+    let Some(pair) = pair_guard.0.take() else {
+        return Err(TransportError::Pairing("pair response malformed".into()));
+    };
+    let (relay_origin, device_token, device_token_expires_at) = match access {
+        Some((origin, mut token, exp)) => {
+            (Some(origin), Some(std::mem::take(&mut *token)), Some(exp))
+        }
+        None => (None, None, None),
+    };
+    let credential = Credential {
+        client_key_pem: std::mem::take(&mut generated.key_pem),
         client_cert_pem: pair.client_cert,
         ca_chain_pem: pair.ca_chain,
         ca_fp_prefix: ca_fp_prefix.to_vec(),
@@ -578,10 +1015,11 @@ fn credential_from_direct_pair_response(
         endpoints: all_endpoints.iter().map(EndpointAddr::from).collect(),
         home_attestation: pair.home_attestation,
         local_endpoints: pair.local_endpoints,
-        relay_origin: access.as_ref().map(|a| a.0.clone()),
-        device_token: access.as_ref().map(|a| a.1.clone()),
-        device_token_expires_at: access.map(|a| a.2),
-    })
+        relay_origin,
+        device_token,
+        device_token_expires_at,
+    };
+    Ok((credential, relay_access_rejected))
 }
 
 #[cfg(test)]

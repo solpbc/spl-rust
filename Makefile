@@ -71,6 +71,8 @@ targets:
 	@$(CARGO) check -p spl-home
 	@echo "== spl-bridge (host)"
 	@$(CARGO) check -p spl-bridge
+	@echo "== spl-client (host)"
+	@$(CARGO) check -p spl-client
 
 # Records the transport tier's contribution to a consumer's binary. Evidence for
 # the release record, NOT a pass/fail threshold: its job is to make a future

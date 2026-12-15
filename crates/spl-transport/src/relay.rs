@@ -29,11 +29,11 @@ use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
-};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
+use zeroize::Zeroizing;
 
 use crate::connection::run_request_over_stream;
+use crate::socket_util::{self, DialOptions};
 use crate::tls::pinned_server_name;
 use crate::{RelayError, TransportError, classify_dial_refusal};
 
@@ -158,6 +158,13 @@ impl RelayTerminationHandle {
 
     pub(crate) fn current_error(&self) -> Option<RelayError> {
         self.current().map(relay_error_from_termination)
+    }
+
+    pub(crate) fn close_code(&self) -> Option<u16> {
+        match self.current() {
+            Some(WsTermination::Close(code)) => Some(code),
+            _ => None,
+        }
     }
 
     fn record(&self, value: WsTermination) {
@@ -326,6 +333,79 @@ impl AsyncWrite for WsByteDuplex {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct RelayDialError {
+    pub(crate) error: TransportError,
+    pub(crate) upgrade_status: Option<u16>,
+    pub(crate) close_code: Option<u16>,
+}
+
+impl From<TransportError> for RelayDialError {
+    fn from(error: TransportError) -> Self {
+        Self {
+            error,
+            upgrade_status: None,
+            close_code: None,
+        }
+    }
+}
+
+fn ws_host_port(request: &Request) -> Result<(String, u16), TransportError> {
+    let uri = request.uri();
+    let scheme = uri.scheme_str().unwrap_or("");
+    let default_port = if scheme.eq_ignore_ascii_case("wss") {
+        443
+    } else if scheme.eq_ignore_ascii_case("ws") {
+        80
+    } else {
+        return Err(TransportError::PairLink(
+            "unsupported relay websocket scheme".into(),
+        ));
+    };
+    let host_raw = uri
+        .host()
+        .ok_or_else(|| TransportError::PairLink("relay websocket URL missing host".into()))?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = uri.port_u16().unwrap_or(default_port);
+    Ok((host, port))
+}
+
+async fn connect_ws_with_options(
+    request: Request,
+    outer: Arc<ClientConfig>,
+    options: &DialOptions,
+    map_http_status: fn(u16) -> RelayError,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, RelayDialError> {
+    let (host, port) = ws_host_port(&request)?;
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let tcp = socket_util::connect_tcp(&host, port, DIAL_TIMEOUT, options).await?;
+    // `request` preserves the original URL host, so `client_async_tls_with_config`
+    // uses the original DNS hostname for outer TLS SNI and WebPKI verification,
+    // never the resolved SocketAddr IP.
+    let dial = client_async_tls_with_config(request, tcp, None, Some(Connector::Rustls(outer)));
+    match tokio::time::timeout_at(deadline, dial).await {
+        Err(_) => Err(RelayDialError::from(TransportError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "relay ws dial timed out",
+        )))),
+        Ok(Ok((ws, _response))) => Ok(ws),
+        Ok(Err(WsError::Http(response))) => {
+            let status = response.status().as_u16();
+            Err(RelayDialError {
+                error: TransportError::Relay(map_http_status(status)),
+                upgrade_status: Some(status),
+                close_code: None,
+            })
+        }
+        Ok(Err(e)) => Err(RelayDialError::from(TransportError::Tls(format!(
+            "relay ws upgrade: {e}"
+        )))),
+    }
+}
+
 /// Dial an authenticated relay WebSocket for an established device.
 ///
 /// # Errors
@@ -336,26 +416,27 @@ pub async fn dial_relay_ws(
     device_token: &str,
     outer: Arc<ClientConfig>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
+    dial_relay_ws_with_options(url, device_token, outer, &DialOptions::default())
+        .await
+        .map_err(|err| err.error)
+}
+
+pub(crate) async fn dial_relay_ws_with_options(
+    url: &str,
+    device_token: &str,
+    outer: Arc<ClientConfig>,
+    options: &DialOptions,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, RelayDialError> {
     let mut request = url
         .into_client_request()
         .map_err(|e| TransportError::Tls(format!("relay dial request: {e}")))?;
-    let authorization = format!("Bearer {device_token}")
+    let auth_value = Zeroizing::new(format!("Bearer {device_token}"));
+    let authorization = auth_value
+        .as_str()
         .parse()
         .map_err(|_| TransportError::Tls("relay authorization header".into()))?;
     request.headers_mut().insert(AUTHORIZATION, authorization);
-
-    let dial = connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(outer)));
-    match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
-        Err(_) => Err(TransportError::Io(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "relay ws dial timed out",
-        ))),
-        Ok(Ok((ws, _response))) => Ok(ws),
-        Ok(Err(WsError::Http(response))) => Err(TransportError::Relay(
-            relay_error_from_upgrade_status(response.status().as_u16()),
-        )),
-        Ok(Err(e)) => Err(TransportError::Tls(format!("relay ws upgrade: {e}"))),
-    }
+    connect_ws_with_options(request, outer, options, relay_error_from_upgrade_status).await
 }
 
 fn build_pair_dial_request(url: &str, rk_hex: &str) -> Result<Request, TransportError> {
@@ -376,24 +457,32 @@ fn build_pair_dial_request(url: &str, rk_hex: &str) -> Result<Request, Transport
 ///
 /// Returns a typed pair-window rejection or a TLS, URL, timeout, or WebSocket
 /// error.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn dial_pair_relay_ws(
     url: &str,
     rk_hex: &str,
     outer: Arc<ClientConfig>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
+    dial_pair_relay_ws_with_options(url, rk_hex, outer, &DialOptions::default())
+        .await
+        .map_err(|err| err.error)
+}
+
+pub(crate) async fn dial_pair_relay_ws_with_options(
+    url: &str,
+    rk_hex: &str,
+    outer: Arc<ClientConfig>,
+    options: &DialOptions,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, RelayDialError> {
     let request = build_pair_dial_request(url, rk_hex)?;
-    let dial = connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(outer)));
-    match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
-        Err(_) => Err(TransportError::Io(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "relay ws dial timed out",
-        ))),
-        Ok(Ok((ws, _response))) => Ok(ws),
-        Ok(Err(WsError::Http(response))) => Err(TransportError::Relay(
-            relay_error_from_pair_upgrade_status(response.status().as_u16()),
-        )),
-        Ok(Err(e)) => Err(TransportError::Tls(format!("relay ws upgrade: {e}"))),
-    }
+    connect_ws_with_options(
+        request,
+        outer,
+        options,
+        relay_error_from_pair_upgrade_status,
+    )
+    .await
 }
 
 /// Send one HTTP request over an already-established relay WebSocket.
@@ -431,15 +520,43 @@ pub(crate) struct RelayCarrier {
     pub(crate) termination: RelayTerminationHandle,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn dial_relay_carrier(
     inner_config: Arc<ClientConfig>,
     relay_origin: &str,
     instance_id: &str,
     device_token: &str,
 ) -> Result<RelayCarrier, TransportError> {
-    let url = spl_core::relay::dial_url(relay_origin, instance_id)
+    dial_relay_carrier_with_options(
+        inner_config,
+        relay_origin,
+        instance_id,
+        device_token,
+        false,
+        &DialOptions::default(),
+    )
+    .await
+    .map_err(|err| err.error)
+}
+
+pub(crate) async fn dial_relay_carrier_with_options(
+    inner_config: Arc<ClientConfig>,
+    relay_origin: &str,
+    instance_id: &str,
+    device_token: &str,
+    strict_https: bool,
+    options: &DialOptions,
+) -> Result<RelayCarrier, RelayDialError> {
+    let origin_checked = if strict_https {
+        spl_core::pairlink::canonicalize_strict_https_origin(relay_origin)
+            .map_err(|e| TransportError::PairLink(format!("relay origin: {e}")))?
+    } else {
+        relay_origin.to_string()
+    };
+    let url = spl_core::relay::dial_url(&origin_checked, instance_id)
         .map_err(|e| TransportError::PairLink(format!("relay origin: {e}")))?;
-    let ws = dial_relay_ws(&url, device_token, outer_config()).await?;
+    let ws = dial_relay_ws_with_options(&url, device_token, outer_config(), options).await?;
     let (duplex, termination) = WsByteDuplex::new(ws);
     let connector = TlsConnector::from(inner_config);
     let tls = match tokio::time::timeout(
@@ -448,9 +565,21 @@ pub(crate) async fn dial_relay_carrier(
     )
     .await
     {
-        Err(_) => return Err(TransportError::Relay(RelayError::Stalled)),
+        Err(_) => {
+            return Err(RelayDialError {
+                error: TransportError::Relay(RelayError::Stalled),
+                upgrade_status: None,
+                close_code: termination.close_code(),
+            });
+        }
         Ok(Ok(tls)) => tls,
-        Ok(Err(error)) => return Err(inner_handshake_error(&termination, &error)),
+        Ok(Err(error)) => {
+            return Err(RelayDialError {
+                error: inner_handshake_error(&termination, &error),
+                upgrade_status: None,
+                close_code: termination.close_code(),
+            });
+        }
     };
 
     Ok(RelayCarrier {
@@ -654,5 +783,139 @@ mod tests {
             inner_handshake_error(&RelayTerminationHandle::new(), &error),
             TransportError::Tls(_)
         ));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "positive and negative SNI/WebPKI twins share one test CA fixture"
+    )]
+    async fn host_resolver_preserves_sni_and_webpki_hostname_for_relay_ws() {
+        use std::net::SocketAddr;
+
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{RootCertStore, ServerConfig};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_tungstenite::accept_async;
+
+        use crate::socket_util::HostResolver;
+
+        struct FixedResolver(SocketAddr);
+        impl HostResolver for FixedResolver {
+            fn resolve(&self, _host: &str, _port: u16) -> io::Result<Vec<SocketAddr>> {
+                Ok(vec![self.0])
+            }
+        }
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let outer = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+
+        // Positive twin: WSS cert SAN matches original DNS hostname while TCP dials loopback.
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_params =
+            CertificateParams::new(vec!["ws-relay.synthetic.test".to_string()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let observed_sni: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let observed_sni_task = Arc::clone(&observed_sni);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = TlsAcceptor::from(server_cfg).accept(tcp).await.unwrap();
+            *observed_sni_task.lock().unwrap() = tls.get_ref().1.server_name().map(str::to_owned);
+            let _ws = accept_async(tls).await.unwrap();
+        });
+
+        let options = DialOptions {
+            bind_ifindex: None,
+            resolver: Some(Arc::new(FixedResolver(addr))),
+        };
+        let url = format!(
+            "wss://ws-relay.synthetic.test:{}/session/dial/test-instance",
+            addr.port()
+        );
+        let ws = dial_relay_ws_with_options(&url, "tok", Arc::clone(&outer), &options)
+            .await
+            .unwrap();
+        drop(ws);
+        server.await.unwrap();
+        assert_eq!(
+            observed_sni.lock().unwrap().as_deref(),
+            Some("ws-relay.synthetic.test")
+        );
+
+        // Negative twin: wrong hostname cert fails WebPKI verification on WSS.
+        let wrong_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let wrong_params =
+            CertificateParams::new(vec!["other-relay.synthetic.test".to_string()]).unwrap();
+        let wrong_cert = wrong_params
+            .signed_by(&wrong_key, &ca_cert, &ca_key)
+            .unwrap();
+        let wrong_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(wrong_cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(wrong_key.serialize_der())),
+            )
+            .unwrap(),
+        );
+        let wrong_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let wrong_addr = wrong_listener.local_addr().unwrap();
+        let wrong_server = tokio::spawn(async move {
+            let (tcp, _) = wrong_listener.accept().await.unwrap();
+            let _ = TlsAcceptor::from(wrong_cfg).accept(tcp).await;
+        });
+        let wrong_options = DialOptions {
+            bind_ifindex: None,
+            resolver: Some(Arc::new(FixedResolver(wrong_addr))),
+        };
+        let wrong_url = format!(
+            "wss://ws-relay.synthetic.test:{}/session/dial/test-instance",
+            wrong_addr.port()
+        );
+        let err = dial_relay_ws_with_options(&wrong_url, "tok", outer, &wrong_options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.error, TransportError::Tls(_)),
+            "expected TLS hostname failure, got {:?}",
+            err.error
+        );
+        let _ = wrong_server.await;
     }
 }

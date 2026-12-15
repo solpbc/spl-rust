@@ -76,6 +76,9 @@ fn parse_chunk_size(line: &str) -> Result<usize, HttpError> {
     Ok(size)
 }
 
+/// Maximum bytes buffered while collecting chunked HTTP trailers (or a chunk size line).
+pub const MAX_TRAILER_BLOCK_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkState {
     Size,
@@ -89,13 +92,17 @@ enum ChunkState {
 /// Incremental decoder for `Transfer-Encoding: chunked` response bodies.
 ///
 /// `push` buffers partial size lines, chunk data, and terminators across calls,
-/// returning only newly decoded body bytes. The terminal zero-size chunk does
-/// not itself produce bytes; trailers are consumed and ignored.
-/// Each declared chunk is capped at [`MAX_PAYLOAD`].
+/// streaming decoded body bytes incrementally as they arrive. The terminal
+/// zero-size chunk collects optional trailer headers (capped at
+/// [`MAX_TRAILER_BLOCK_BYTES`]) which callers can retrieve via
+/// [`take_trailers`](Self::take_trailers). Each declared chunk is capped at
+/// [`MAX_PAYLOAD`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct ChunkedDecoder {
     buf: Vec<u8>,
     state: ChunkState,
+    trailers: Vec<(String, String)>,
+    incremental: bool,
 }
 
 impl Default for ChunkedDecoder {
@@ -103,14 +110,27 @@ impl Default for ChunkedDecoder {
         Self {
             buf: Vec::new(),
             state: ChunkState::Size,
+            trailers: Vec::new(),
+            incremental: false,
         }
     }
 }
 
 impl ChunkedDecoder {
-    /// Construct an empty incremental chunked-body decoder.
+    /// Construct an empty chunked-body decoder preserving whole-chunk emission
+    /// for existing callers.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a streaming chunked-body decoder that emits decoded chunk
+    /// payload slices incrementally as frames arrive, preventing flow-control
+    /// stalls on chunks larger than `INITIAL_WINDOW`.
+    pub fn new_streaming() -> Self {
+        Self {
+            incremental: true,
+            ..Self::default()
+        }
     }
 
     /// Whether the terminal chunk and complete trailer terminator were received.
@@ -118,9 +138,16 @@ impl ChunkedDecoder {
         self.state == ChunkState::Done
     }
 
+    /// Take any parsed chunked trailer headers collected after the terminal
+    /// zero-size chunk, lowercasing header names and preserving wire order.
+    pub fn take_trailers(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.trailers)
+    }
+
     fn fail(&mut self, err: HttpError) -> HttpError {
         self.state = ChunkState::Failed;
         self.buf.clear();
+        self.trailers.clear();
         err
     }
 
@@ -129,8 +156,8 @@ impl ChunkedDecoder {
     /// # Errors
     ///
     /// Returns [`HttpError::BadChunkedBody`] for malformed size lines, chunks
-    /// larger than [`MAX_PAYLOAD`], or invalid chunk terminators. Once failed,
-    /// the decoder remains failed.
+    /// larger than [`MAX_PAYLOAD`], invalid chunk terminators, or malformed /
+    /// oversized trailer blocks. Once failed, the decoder remains failed.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, HttpError> {
         if self.state == ChunkState::Done {
             return Ok(Vec::new());
@@ -148,6 +175,11 @@ impl ChunkedDecoder {
             match self.state {
                 ChunkState::Size => {
                     let Some(line_end) = find_subsequence(&self.buf, b"\r\n") else {
+                        if self.buf.len() > MAX_TRAILER_BLOCK_BYTES {
+                            let err =
+                                HttpError::BadChunkedBody("chunk size line exceeds limit".into());
+                            return Err(self.fail(err));
+                        }
                         break;
                     };
                     let size_text = String::from_utf8_lossy(&self.buf[..line_end]);
@@ -162,13 +194,28 @@ impl ChunkedDecoder {
                         ChunkState::Data(size)
                     };
                 }
-                ChunkState::Data(size) => {
-                    if self.buf.len() < size {
-                        break;
+                ChunkState::Data(remaining) => {
+                    if self.incremental {
+                        if self.buf.is_empty() {
+                            break;
+                        }
+                        let take = self.buf.len().min(remaining);
+                        out.extend_from_slice(&self.buf[..take]);
+                        self.buf.drain(..take);
+                        let left = remaining - take;
+                        self.state = if left == 0 {
+                            ChunkState::DataCrlf
+                        } else {
+                            ChunkState::Data(left)
+                        };
+                    } else {
+                        if self.buf.len() < remaining {
+                            break;
+                        }
+                        out.extend_from_slice(&self.buf[..remaining]);
+                        self.buf.drain(..remaining);
+                        self.state = ChunkState::DataCrlf;
                     }
-                    out.extend_from_slice(&self.buf[..size]);
-                    self.buf.drain(..size);
-                    self.state = ChunkState::DataCrlf;
                 }
                 ChunkState::DataCrlf => {
                     if self.buf.len() < 2 {
@@ -182,17 +229,9 @@ impl ChunkedDecoder {
                     self.state = ChunkState::Size;
                 }
                 ChunkState::Trailer => {
-                    if self.buf.starts_with(b"\r\n") {
-                        self.buf.clear();
-                        self.state = ChunkState::Done;
+                    if self.parse_trailer_block()? {
                         break;
                     }
-                    let Some(trailer_end) = find_subsequence(&self.buf, b"\r\n\r\n") else {
-                        break;
-                    };
-                    self.buf.drain(..trailer_end + 4);
-                    self.buf.clear();
-                    self.state = ChunkState::Done;
                     break;
                 }
                 ChunkState::Done | ChunkState::Failed => break,
@@ -200,6 +239,45 @@ impl ChunkedDecoder {
         }
 
         Ok(out)
+    }
+
+    fn parse_trailer_block(&mut self) -> Result<bool, HttpError> {
+        if self.buf.starts_with(b"\r\n") {
+            self.buf.clear();
+            self.state = ChunkState::Done;
+            return Ok(true);
+        }
+        let Some(trailer_end) = find_subsequence(&self.buf, b"\r\n\r\n") else {
+            if self.buf.len() > MAX_TRAILER_BLOCK_BYTES {
+                let err = HttpError::BadChunkedBody("chunked trailers exceed limit".into());
+                return Err(self.fail(err));
+            }
+            return Ok(false);
+        };
+        if trailer_end + 4 > MAX_TRAILER_BLOCK_BYTES {
+            let err = HttpError::BadChunkedBody("chunked trailers exceed limit".into());
+            return Err(self.fail(err));
+        }
+        let raw_trailers = String::from_utf8_lossy(&self.buf[..trailer_end]);
+        for line in raw_trailers.split("\r\n") {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                let err = HttpError::BadChunkedBody("malformed chunked trailer line".into());
+                return Err(self.fail(err));
+            };
+            let key = name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                let err = HttpError::BadChunkedBody("empty chunked trailer name".into());
+                return Err(self.fail(err));
+            }
+            self.trailers.push((key, value.trim().to_string()));
+        }
+        self.buf.drain(..trailer_end + 4);
+        self.buf.clear();
+        self.state = ChunkState::Done;
+        Ok(true)
     }
 }
 
@@ -213,15 +291,13 @@ fn is_framing_owned(name: &str) -> bool {
         || name.eq_ignore_ascii_case("accept")
 }
 
-/// Build the HTTP/1.1 request head for a single PL stream with an explicit `host`.
-/// `headers` are the caller's extra headers (e.g. auth, content-type); `host`,
-/// `content-length`, and a default `accept` are added by the transport, `accept` overridable.
-pub fn build_request_head_with_host(
+fn build_request_head_inner(
     method: &str,
     path: &str,
     host: &str,
     headers: &[(String, String)],
-    content_length: usize,
+    content_length: u64,
+    default_accept: Option<&str>,
 ) -> Vec<u8> {
     let mut head = String::new();
     head.push_str(method);
@@ -232,25 +308,36 @@ pub fn build_request_head_with_host(
     head.push_str(host);
     head.push_str("\r\n");
 
-    match headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
-    {
-        Some((k, v)) => {
+    if let Some(fallback_accept) = default_accept {
+        if let Some((k, v)) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        {
             head.push_str(k);
             head.push_str(": ");
             head.push_str(v);
             head.push_str("\r\n");
-        }
-        None => head.push_str("accept: application/json\r\n"),
-    }
-
-    for (name, value) in headers {
-        if !is_framing_owned(name) {
-            head.push_str(name);
-            head.push_str(": ");
-            head.push_str(value);
+        } else {
+            head.push_str("accept: ");
+            head.push_str(fallback_accept);
             head.push_str("\r\n");
+        }
+        for (name, value) in headers {
+            if !is_framing_owned(name) {
+                head.push_str(name);
+                head.push_str(": ");
+                head.push_str(value);
+                head.push_str("\r\n");
+            }
+        }
+    } else {
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("content-length") {
+                head.push_str(name);
+                head.push_str(": ");
+                head.push_str(value);
+                head.push_str("\r\n");
+            }
         }
     }
 
@@ -259,6 +346,63 @@ pub fn build_request_head_with_host(
     head.push_str("\r\n\r\n");
 
     head.into_bytes()
+}
+
+/// Build the HTTP/1.1 request head for a single PL stream with an explicit `host`
+/// and a `u64` content length, injecting `accept: application/json` when omitted.
+pub fn build_request_head_with_host_u64(
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(String, String)],
+    content_length: u64,
+) -> Vec<u8> {
+    build_request_head_inner(
+        method,
+        path,
+        host,
+        headers,
+        content_length,
+        Some("application/json"),
+    )
+}
+
+/// Build the HTTP/1.1 request head for a single PL stream with the default
+/// `spl.local` host and a `u64` content length, injecting `accept: application/json`
+/// when omitted.
+pub fn build_request_head_u64(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    content_length: u64,
+) -> Vec<u8> {
+    build_request_head_with_host_u64(method, path, DEFAULT_HTTP_HOST, headers, content_length)
+}
+
+/// Build the HTTP/1.1 request head for a single PL stream without injecting an
+/// unsolicited `accept` header when the caller omits one. Framing-owned `host`
+/// and `content-length` remain transport-owned.
+pub fn build_request_head_raw_u64(
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(String, String)],
+    content_length: u64,
+) -> Vec<u8> {
+    build_request_head_inner(method, path, host, headers, content_length, None)
+}
+
+/// Build the HTTP/1.1 request head for a single PL stream with an explicit `host`.
+/// `headers` are the caller's extra headers (e.g. auth, content-type); `host`,
+/// `content-length`, and a default `accept` are added by the transport, `accept` overridable.
+pub fn build_request_head_with_host(
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(String, String)],
+    content_length: usize,
+) -> Vec<u8> {
+    build_request_head_with_host_u64(method, path, host, headers, content_length as u64)
 }
 
 /// Build the HTTP/1.1 request head for a single PL stream with the default `spl.local` host.
@@ -356,13 +500,17 @@ pub fn parse_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
     })
 }
 
-/// Parse an HTTP/1.1 response head without the trailing `\r\n\r\n`.
+/// Parsed HTTP/1.1 response head carrying `(status, reason_phrase, headers)`.
+pub type ParsedHeadWithReason = (u16, String, Vec<(String, String)>);
+
+/// Parse an HTTP/1.1 response head without the trailing `\r\n\r\n`, returning
+/// `(status, reason_phrase, headers)`.
 ///
 /// # Errors
 ///
 /// Returns [`HttpError::MissingStatusLine`] or [`HttpError::BadStatusLine`]
 /// when a numeric response status cannot be read.
-pub fn parse_head(head_bytes: &[u8]) -> Result<(u16, Vec<(String, String)>), HttpError> {
+pub fn parse_head_with_reason(head_bytes: &[u8]) -> Result<ParsedHeadWithReason, HttpError> {
     // Headers are ASCII/latin-1; lossy is safe and matches the reference parser.
     let head = String::from_utf8_lossy(head_bytes);
     let mut lines = head.split("\r\n");
@@ -374,6 +522,7 @@ pub fn parse_head(head_bytes: &[u8]) -> Result<(u16, Vec<(String, String)>), Htt
         .next()
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| HttpError::BadStatusLine(status_line.to_string()))?;
+    let reason = status_parts.next().unwrap_or("").trim().to_string();
 
     let mut headers = Vec::new();
     for line in lines {
@@ -384,6 +533,17 @@ pub fn parse_head(head_bytes: &[u8]) -> Result<(u16, Vec<(String, String)>), Htt
         }
     }
 
+    Ok((status, reason, headers))
+}
+
+/// Parse an HTTP/1.1 response head without the trailing `\r\n\r\n`.
+///
+/// # Errors
+///
+/// Returns [`HttpError::MissingStatusLine`] or [`HttpError::BadStatusLine`]
+/// when a numeric response status cannot be read.
+pub fn parse_head(head_bytes: &[u8]) -> Result<(u16, Vec<(String, String)>), HttpError> {
+    let (status, _reason, headers) = parse_head_with_reason(head_bytes)?;
     Ok((status, headers))
 }
 
@@ -742,5 +902,76 @@ mod tests {
             parse_response(b"HTTP/1.1 200 OK\r\n").unwrap_err(),
             HttpError::MissingTerminator
         );
+    }
+
+    #[test]
+    fn parse_head_with_reason_preserves_custom_reason_and_empty_reason() {
+        let (status, reason, headers) =
+            parse_head_with_reason(b"HTTP/1.1 201 Created Custom\r\nX-Test: ok").unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(reason, "Created Custom");
+        assert_eq!(headers, vec![("x-test".to_string(), "ok".to_string())]);
+
+        let (status2, reason2, _) = parse_head_with_reason(b"HTTP/1.1 204").unwrap();
+        assert_eq!(status2, 204);
+        assert_eq!(reason2, "");
+    }
+
+    #[test]
+    fn build_request_head_raw_u64_omits_default_accept_and_encodes_u64_length() {
+        let len = (u32::MAX as u64) + 99;
+        let raw = build_request_head_raw_u64(
+            "PUT",
+            "/upload",
+            "journal.local",
+            &[("X-Custom".to_string(), "1".to_string())],
+            len,
+        );
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains(&format!("content-length: {len}\r\n")));
+        assert!(!text.to_ascii_lowercase().contains("accept:"));
+        assert!(text.contains("X-Custom: 1\r\n"));
+    }
+
+    #[test]
+    fn chunked_decoder_streams_large_chunks_incrementally_and_collects_trailers() {
+        let mut decoder = ChunkedDecoder::new_streaming();
+        let big_size = 128 * 1024;
+        let header = format!("{big_size:x}\r\n");
+        assert!(decoder.push(header.as_bytes()).unwrap().is_empty());
+
+        // Feed in 16 KiB slices — each slice must emit immediately without buffering the whole 128 KiB.
+        let mut emitted = 0usize;
+        for _ in 0..8 {
+            let out = decoder.push(&[b'z'; 16 * 1024]).unwrap();
+            assert_eq!(out.len(), 16 * 1024);
+            emitted += out.len();
+        }
+        assert_eq!(emitted, big_size);
+        assert!(
+            decoder
+                .push(b"\r\n0\r\nX-Checksum: sha256=abc\r\nX-Done: yes\r\n\r\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(decoder.state, ChunkState::Done);
+        assert_eq!(
+            decoder.take_trailers(),
+            vec![
+                ("x-checksum".to_string(), "sha256=abc".to_string()),
+                ("x-done".to_string(), "yes".to_string()),
+            ]
+        );
+        assert!(decoder.take_trailers().is_empty());
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_oversized_trailer_block_fail_closed() {
+        let mut decoder = ChunkedDecoder::new();
+        assert!(decoder.push(b"0\r\n").unwrap().is_empty());
+        let huge = format!("X-Pad: {}\r\n", "a".repeat(MAX_TRAILER_BLOCK_BYTES));
+        let err = decoder.push(huge.as_bytes()).unwrap_err();
+        assert!(matches!(err, HttpError::BadChunkedBody(_)));
+        assert_eq!(decoder.state, ChunkState::Failed);
     }
 }

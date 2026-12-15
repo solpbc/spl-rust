@@ -13,16 +13,15 @@ use spl_core::mux::MAX_ASSEMBLED_BYTES;
 use crate::client::{
     RefreshAction, RelayPermit, TransportClient, now_secs, relay_fault_is_transient_err,
 };
-use crate::connection::{RefusalNaming, dial_tls, run_request_over_stream_with_options};
+use crate::connection::{
+    RefusalNaming, dial_tls_with_options, run_request_over_stream_with_options,
+};
 use crate::observe::{
     OperationObserver, note_dial_attempt, note_direct_success, note_relay_success,
     note_selected_path,
 };
-use crate::relay::dial_relay_carrier;
+use crate::relay::dial_relay_carrier_with_options;
 use crate::{RelayError, TransportError, prefer_refusal};
-
-const MAX_ATTEMPTS: usize = 5;
-const RELAY_MAX_TRANSIENT_ATTEMPTS: usize = 5;
 
 /// Replay policy for the request method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -202,69 +201,80 @@ impl TransportClient {
         let mut last_lan_err = None;
 
         // 1. Direct LAN iteration
-        for attempt in 0..MAX_ATTEMPTS {
-            for endpoint in &self.credential.endpoints {
-                attempts += 1;
-                note_dial_attempt(options.observer);
+        if self.dial_policy.allow_direct {
+            let endpoints = self.endpoints();
+            let max_direct_attempts = self.dial_policy.max_direct_attempts;
+            for attempt in 0..max_direct_attempts {
+                for endpoint in &endpoints {
+                    attempts += 1;
+                    note_dial_attempt(options.observer);
 
-                let dialed = dial_tls(self.config.clone(), &endpoint.host, endpoint.port).await;
-                self.note_dial(
-                    Some(&crate::endpoint_address(&endpoint.host, endpoint.port)),
-                    dialed.as_ref().map(|_| ()),
-                );
-                match dialed {
-                    Err(error) => {
-                        last_lan_err = Some(prefer_refusal(last_lan_err.take(), error));
-                    }
-                    Ok(stream) => {
-                        let write_initiated = AtomicBool::new(false);
-                        match run_request_over_stream_with_options(
-                            stream,
-                            method,
-                            path,
-                            headers,
-                            body,
-                            options.response_cap,
-                            options.observer,
-                            &write_initiated,
-                            RefusalNaming::BeforeFirstData,
-                        )
-                        .await
-                        {
-                            Ok(response) => {
-                                note_direct_success(options.observer);
-                                note_selected_path(options.observer, SelectedPath::Direct);
-                                return Ok(RequestOutcome {
-                                    response,
-                                    path: SelectedPath::Direct,
-                                    attempts,
-                                });
-                            }
-                            Err(error) => {
-                                let write_started = write_initiated.load(Ordering::Acquire)
-                                    && options.replay == ReplayPolicy::ForbidAfterWrite;
-                                let error = end_on_refusal(error, write_started)?;
-                                if write_started {
-                                    return Err(RequestError::ReplayUnsafe(error));
+                    let dialed = dial_tls_with_options(
+                        self.config.clone(),
+                        &endpoint.host,
+                        endpoint.port,
+                        &self.dial_policy.dial_options,
+                    )
+                    .await;
+                    self.note_dial(
+                        Some(&crate::endpoint_address(&endpoint.host, endpoint.port)),
+                        dialed.as_ref().map(|_| ()),
+                    );
+                    match dialed {
+                        Err(error) => {
+                            last_lan_err = Some(prefer_refusal(last_lan_err.take(), error));
+                        }
+                        Ok(stream) => {
+                            let write_initiated = AtomicBool::new(false);
+                            match run_request_over_stream_with_options(
+                                stream,
+                                method,
+                                path,
+                                headers,
+                                body,
+                                options.response_cap,
+                                options.observer,
+                                &write_initiated,
+                                RefusalNaming::BeforeFirstData,
+                            )
+                            .await
+                            {
+                                Ok(response) => {
+                                    note_direct_success(options.observer);
+                                    note_selected_path(options.observer, SelectedPath::Direct);
+                                    return Ok(RequestOutcome {
+                                        response,
+                                        path: SelectedPath::Direct,
+                                        attempts,
+                                    });
                                 }
-                                last_lan_err = Some(prefer_refusal(last_lan_err.take(), error));
+                                Err(error) => {
+                                    let write_started = write_initiated.load(Ordering::Acquire)
+                                        && options.replay == ReplayPolicy::ForbidAfterWrite;
+                                    let error = end_on_refusal(error, write_started)?;
+                                    if write_started {
+                                        return Err(RequestError::ReplayUnsafe(error));
+                                    }
+                                    last_lan_err = Some(prefer_refusal(last_lan_err.take(), error));
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            match &last_lan_err {
-                Some(
-                    TransportError::Tls(_)
-                    | TransportError::UnknownJournal(_)
-                    | TransportError::Io(_),
-                ) => {
-                    if attempt + 1 < MAX_ATTEMPTS {
-                        tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                match &last_lan_err {
+                    Some(
+                        TransportError::Tls(_)
+                        | TransportError::UnknownJournal(_)
+                        | TransportError::Io(_),
+                    ) => {
+                        if attempt + 1 < max_direct_attempts {
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1)))
+                                .await;
+                        }
                     }
+                    _ => break,
                 }
-                _ => break,
             }
         }
 
@@ -284,18 +294,17 @@ impl TransportClient {
         if self.relay_ineligible.load(Ordering::SeqCst) {
             return Err(RequestError::PublicationIndeterminate);
         }
-        if !self.relay_eligible() {
+        if !self.dial_policy.allow_relay || !self.relay_eligible() {
             return Err(RequestError::Transport(lan_err));
         }
 
-        let origin = self
-            .credential
-            .relay_origin
-            .as_deref()
-            .ok_or(TransportError::NoEndpoint)?;
+        let (origin, mut token_arc) = self.snapshot_relay().ok_or(TransportError::NoEndpoint)?;
+        let origin = origin.as_str();
         let instance_id = &self.credential.instance_id;
 
-        let current = self.current_token().await;
+        let current = Self::read_token_zeroizing(&token_arc)
+            .await
+            .ok_or(TransportError::NoEndpoint)?;
         let proactive_refresh_needed = if let Some(claims) = jwt::decode_unverified_claims(&current)
         {
             jwt::should_refresh(&claims, now_secs())
@@ -303,9 +312,14 @@ impl TransportClient {
             false
         };
 
-        if proactive_refresh_needed {
-            match Box::pin(self.refresh_if_current(origin, &current)).await {
-                RefreshAction::Redial | RefreshAction::Transient => {}
+        if self.dial_policy.auto_refresh && proactive_refresh_needed {
+            match Box::pin(self.refresh_if_current(origin, &token_arc, &current)).await {
+                RefreshAction::Redial => {
+                    if !self.sync_same_origin_token_arc(origin, &mut token_arc) {
+                        return Err(RequestError::Transport(TransportError::NoEndpoint));
+                    }
+                }
+                RefreshAction::Transient => {}
                 RefreshAction::Terminal => {
                     return Err(RequestError::Transport(TransportError::Relay(
                         RelayError::Unauthorized,
@@ -324,18 +338,31 @@ impl TransportClient {
                 },
             }
         }
+        drop(current);
 
+        let max_relay_attempts = self.dial_policy.max_relay_attempts.max(1);
         let mut reactive_refreshed = false;
         let mut transient_attempt = 0usize;
 
         loop {
             check_fence(self.publication.as_ref())?;
 
-            let token = self.current_token().await;
+            let token = Self::read_token_zeroizing(&token_arc)
+                .await
+                .ok_or(TransportError::NoEndpoint)?;
             attempts += 1;
             note_dial_attempt(options.observer);
 
-            let dialed = dial_relay_carrier(self.config.clone(), origin, instance_id, &token).await;
+            let dialed = dial_relay_carrier_with_options(
+                self.config.clone(),
+                origin,
+                instance_id,
+                &token,
+                self.dial_policy.strict_https_relay,
+                &self.dial_policy.dial_options,
+            )
+            .await
+            .map_err(|err| err.error);
             self.note_dial(None, dialed.as_ref().map(|_| ()));
             match dialed {
                 Ok(carrier) => {
@@ -376,7 +403,7 @@ impl TransportClient {
                                     && options.replay == ReplayPolicy::ReplaySafe)
                             {
                                 transient_attempt += 1;
-                                if transient_attempt >= RELAY_MAX_TRANSIENT_ATTEMPTS {
+                                if transient_attempt >= max_relay_attempts {
                                     return Err(RequestError::Transport(error));
                                 }
                                 tokio::time::sleep(Duration::from_millis(
@@ -390,14 +417,18 @@ impl TransportClient {
                     }
                 }
                 Err(TransportError::Relay(RelayError::Unauthorized)) => {
-                    if reactive_refreshed {
+                    if !self.dial_policy.auto_refresh || reactive_refreshed {
                         return Err(RequestError::Transport(TransportError::Relay(
                             RelayError::Unauthorized,
                         )));
                     }
                     reactive_refreshed = true;
-                    match Box::pin(self.refresh_if_current(origin, &token)).await {
-                        RefreshAction::Redial => {}
+                    match Box::pin(self.refresh_if_current(origin, &token_arc, &token)).await {
+                        RefreshAction::Redial => {
+                            if !self.sync_same_origin_token_arc(origin, &mut token_arc) {
+                                return Err(RequestError::Transport(TransportError::NoEndpoint));
+                            }
+                        }
                         RefreshAction::Terminal | RefreshAction::Transient => {
                             return Err(RequestError::Transport(TransportError::Relay(
                                 RelayError::Unauthorized,
@@ -418,7 +449,7 @@ impl TransportClient {
                 }
                 Err(error) if relay_fault_is_transient_err(&error) => {
                     transient_attempt += 1;
-                    if transient_attempt >= RELAY_MAX_TRANSIENT_ATTEMPTS {
+                    if transient_attempt >= max_relay_attempts {
                         return Err(RequestError::Transport(error));
                     }
                     tokio::time::sleep(Duration::from_millis(250 * transient_attempt as u64)).await;

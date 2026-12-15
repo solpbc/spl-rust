@@ -6,31 +6,33 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use spl_core::bridge::FailureCategory;
 use spl_core::frame::{Frame, FrameDialer, FrameViolation, RESET_CANCEL, RESET_FLOW_CONTROL_ERROR};
 use spl_core::http;
 use spl_core::mux::{
-    CarrierDemux, HttpHead, MuxError, ResetReason, StreamEnd, StreamEvent, StreamItem,
-    UPLOAD_BODY_STAGE_CAPACITY, WindowedUpload,
+    CarrierDemux, HttpHead, MuxError, PeerResetReason, ResetReason, StreamEnd, StreamEvent,
+    StreamItem, UPLOAD_BODY_STAGE_CAPACITY, WindowedUpload,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-
-use crate::client::{CarrierIo, CarrierKind};
-use crate::handshake::HandshakeFailure;
+use crate::client::{CarrierIo, CarrierKind, DialedCarrier};
+use crate::handshake::{HandshakeFailure, HandshakeStop};
 use crate::journal_bridge::{
     CarrierOpener, SharedStatus, begin_carrier_attempt, latch_tls_access_denied, lock_status,
     record_carrier_accepted, record_carrier_failure,
 };
-use crate::{TransportError, classify_tls_refusal, transport_error_code};
+use crate::request::SelectedPath;
+use crate::{
+    RelayError, TransportError, classify_tls_refusal, tls_alert_code, transport_error_code,
+};
 
 const READ_BUF_BYTES: usize = 64 * 1024;
 const COMMAND_QUEUE: usize = 64;
@@ -315,6 +317,240 @@ impl Drop for BodyTx {
     }
 }
 
+/// Keepalive policy governing periodic stream-0 `PING`/`PONG` probes on a
+/// persistent mux carrier.
+///
+/// Setting `run_on_relay: false` disables periodic keepalive `PING` frames on
+/// relay carriers (after any initial verdict `PING`/`PONG` performed by
+/// `connect()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepalivePolicy {
+    /// Interval between periodic `PING` probes.
+    pub interval: Duration,
+    /// Deadline for a `PONG` reply to each `PING`.
+    pub deadline: Duration,
+    /// Consecutive missed probes before tearing down the carrier.
+    pub missed_limit: u32,
+    /// Whether periodic keepalive `PING` probes run on relay carriers.
+    pub run_on_relay: bool,
+}
+
+impl Default for KeepalivePolicy {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(30),
+            deadline: Duration::from_secs(10),
+            missed_limit: 3,
+            run_on_relay: true,
+        }
+    }
+}
+
+/// Typed teardown details for a persistent mux carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierTermination {
+    /// Classified handshake failure category.
+    pub failure: HandshakeFailure,
+    /// Raw TLS alert code when received inside the verdict window, excluding `close_notify`.
+    pub alert_code: Option<u8>,
+    /// Typed outer relay error when the relay closed or rejected the carrier.
+    pub relay_error: Option<RelayError>,
+    /// Exact outer relay WebSocket close code when observed.
+    pub relay_ws_close: Option<u16>,
+    /// Exact outer relay HTTP upgrade status when observed.
+    pub relay_upgrade_status: Option<u16>,
+    /// Whether teardown was caused by a verdict or I/O timeout.
+    pub timed_out: bool,
+}
+
+impl Default for CarrierTermination {
+    fn default() -> Self {
+        Self {
+            failure: HandshakeFailure::Unreachable,
+            alert_code: None,
+            relay_error: None,
+            relay_ws_close: None,
+            relay_upgrade_status: None,
+            timed_out: false,
+        }
+    }
+}
+
+/// Atomic counters exposed for loopback proxy and persistent session telemetry.
+#[derive(Debug, Default)]
+pub(crate) struct CarrierStats {
+    pub(crate) stream_open_failures: AtomicU64,
+    pub(crate) stream_resets: AtomicU64,
+    pub(crate) stream_limit_refusals: AtomicU64,
+    pub(crate) capability_refusals: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`CarrierStats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarrierStatsSnapshot {
+    /// Failed `open_stream` calls on this carrier.
+    pub stream_open_failures: u64,
+    /// Total peer-originated `FLAG_RESET` frames observed across streams.
+    pub stream_resets: u64,
+    /// Peer-originated `RESET_STREAM_LIMIT_EXCEEDED` (`0x03`) frames observed.
+    pub stream_limit_refusals: u64,
+    /// Loopback proxy admission refusals (`bad_host`, `bad_capability`, `oversize`).
+    pub capability_refusals: u64,
+}
+
+impl CarrierStats {
+    pub(crate) fn snapshot(&self) -> CarrierStatsSnapshot {
+        CarrierStatsSnapshot {
+            stream_open_failures: self.stream_open_failures.load(Ordering::Relaxed),
+            stream_resets: self.stream_resets.load(Ordering::Relaxed),
+            stream_limit_refusals: self.stream_limit_refusals.load(Ordering::Relaxed),
+            capability_refusals: self.capability_refusals.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Events emitted by [`MuxCarrier`] to an optional session observer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CarrierObserverEvent {
+    PeerStreamReset {
+        stream_id: u32,
+        reason: PeerResetReason,
+    },
+    CarrierTerminated(CarrierTermination),
+}
+
+pub(crate) type CarrierEventSink = Arc<dyn Fn(CarrierObserverEvent) + Send + Sync>;
+
+/// Outcome of [`MuxCarrier::upgrade_with_dialed_carrier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpgradeVerdict {
+    Upgraded,
+    Unreachable,
+    CertificateUnknown,
+    Refused {
+        alert_code: Option<u8>,
+        stopped: Option<HandshakeStop>,
+    },
+    AccessDenied,
+}
+
+fn terminal_upgrade_verdict(reason: HandshakeStop) -> UpgradeVerdict {
+    match reason {
+        HandshakeStop::TlsAccessDenied => UpgradeVerdict::AccessDenied,
+        HandshakeStop::RefusalsExhausted => UpgradeVerdict::Refused {
+            alert_code: None,
+            stopped: Some(HandshakeStop::RefusalsExhausted),
+        },
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MuxCarrierOptions {
+    pub(crate) keepalive: KeepalivePolicy,
+    pub(crate) no_redial_on_drop: bool,
+    pub(crate) streaming_session: bool,
+    pub(crate) event_sink: Option<CarrierEventSink>,
+}
+
+/// Error returned by [`MuxCarrier::connect_and_verify`] and
+/// [`MuxCarrier::reconnect_and_verify`], distinguishing whether a verdict probe
+/// actually ran on a dialed carrier from pre-dial/dial short-circuits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConnectFailure {
+    pub(crate) termination: CarrierTermination,
+    pub(crate) verdict_probed: bool,
+}
+
+#[derive(Default)]
+struct PendingStreams {
+    active: usize,
+    since_ms: u64,
+}
+
+struct ActivityTracker {
+    started_at: Instant,
+    inbound_activity: AtomicU64,
+    last_activity_ms: AtomicU64,
+    pending: std::sync::Mutex<PendingStreams>,
+}
+
+impl ActivityTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started_at: Instant::now(),
+            inbound_activity: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            pending: std::sync::Mutex::new(PendingStreams::default()),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    fn note_inbound(&self) {
+        self.inbound_activity.fetch_add(1, Ordering::Relaxed);
+        self.last_activity_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn note_outbound(&self) {
+        self.last_activity_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn note_stream_opened(&self) {
+        let now = self.now_ms();
+        self.last_activity_ms.store(now, Ordering::Relaxed);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.active == 0 {
+            pending.since_ms = now;
+        }
+        pending.active = pending.active.saturating_add(1);
+    }
+
+    fn note_stream_closed(&self) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.active = pending.active.saturating_sub(1);
+        if pending.active == 0 {
+            pending.since_ms = 0;
+        }
+    }
+
+    fn inbound_activity(&self) -> u64 {
+        self.inbound_activity.load(Ordering::Relaxed)
+    }
+
+    fn is_transferring(&self, quiet: Duration, pending_limit: Duration) -> bool {
+        let (active, pending_since) = {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (pending.active, pending.since_ms)
+        };
+        if active == 0 {
+            return false;
+        }
+        let now = self.now_ms();
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        let quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX);
+        if now.saturating_sub(last) <= quiet_ms {
+            return true;
+        }
+        let pending_ms = u64::try_from(pending_limit.as_millis()).unwrap_or(u64::MAX);
+        pending_since > 0 && now.saturating_sub(pending_since) < pending_ms
+    }
+}
+
 pub(crate) struct OpenedStream {
     pub(crate) body: BodyTx,
     pub(crate) response: StreamRx,
@@ -323,32 +559,496 @@ pub(crate) struct OpenedStream {
 pub(crate) struct MuxCarrier {
     opener: Arc<dyn CarrierOpener>,
     slot: Mutex<Option<Arc<CarrierHandle>>>,
-    keepalive: KeepaliveConfig,
+    draining: Mutex<Vec<Arc<CarrierHandle>>>,
+    keepalive: Arc<std::sync::Mutex<KeepalivePolicy>>,
+    options: MuxCarrierOptions,
     status: SharedStatus,
+    activity: Arc<ActivityTracker>,
+    stats: Arc<CarrierStats>,
+    last_termination: Arc<std::sync::Mutex<Option<CarrierTermination>>>,
+    ever_connected: AtomicBool,
+    poisoned: AtomicBool,
+    shut_down: AtomicBool,
     #[cfg(test)]
     redial_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl MuxCarrier {
     pub(crate) fn new(opener: Arc<dyn CarrierOpener>, status: SharedStatus) -> Self {
-        Self::with_keepalive(opener, KeepaliveConfig::default(), status)
+        Self::with_options(opener, MuxCarrierOptions::default(), status)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn with_keepalive(
         opener: Arc<dyn CarrierOpener>,
         keepalive: KeepaliveConfig,
         status: SharedStatus,
     ) -> Self {
+        Self::with_options(
+            opener,
+            MuxCarrierOptions {
+                keepalive: KeepalivePolicy {
+                    interval: keepalive.interval,
+                    deadline: keepalive.deadline,
+                    missed_limit: keepalive.max_missed,
+                    run_on_relay: true,
+                },
+                ..MuxCarrierOptions::default()
+            },
+            status,
+        )
+    }
+
+    pub(crate) fn with_options(
+        opener: Arc<dyn CarrierOpener>,
+        options: MuxCarrierOptions,
+        status: SharedStatus,
+    ) -> Self {
         Self {
             opener,
             slot: Mutex::new(None),
-            keepalive,
+            draining: Mutex::new(Vec::new()),
+            keepalive: Arc::new(std::sync::Mutex::new(options.keepalive)),
+            options,
             status,
+            activity: ActivityTracker::new(),
+            stats: Arc::new(CarrierStats::default()),
+            last_termination: Arc::new(std::sync::Mutex::new(None)),
+            ever_connected: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
             #[cfg(test)]
             redial_hook: None,
         }
     }
 
+    pub(crate) fn stats(&self) -> &Arc<CarrierStats> {
+        &self.stats
+    }
+
+    pub(crate) fn status(&self) -> &SharedStatus {
+        &self.status
+    }
+
+    pub(crate) fn inbound_activity(&self) -> u64 {
+        self.activity.inbound_activity()
+    }
+
+    pub(crate) fn is_transferring(&self, quiet: Duration, pending_limit: Duration) -> bool {
+        self.activity.is_transferring(quiet, pending_limit)
+    }
+
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        if self.shut_down.load(Ordering::SeqCst) || self.poisoned.load(Ordering::SeqCst) {
+            return true;
+        }
+        if lock_status(&self.status).snapshot.terminal_reason.is_some() {
+            return true;
+        }
+        self.ever_connected.load(Ordering::SeqCst)
+            && !lock_status(&self.status).snapshot.carrier_live
+    }
+
+    pub(crate) fn last_termination(&self) -> Option<CarrierTermination> {
+        *self
+            .last_termination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) async fn set_keepalive(&self, policy: KeepalivePolicy) {
+        {
+            let mut guard = self
+                .keepalive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = policy;
+        }
+        let handle = self.slot.lock().await.clone();
+        if let Some(handle) = handle {
+            let _ = handle
+                .commands
+                .send(CarrierCommand::SetKeepalive(policy))
+                .await;
+        }
+    }
+
+    /// Ensure a carrier is open and verify acceptance via one bounded stream-0
+    /// verdict `PING`/`PONG` probe before returning.
+    pub(crate) async fn connect_and_verify(
+        &self,
+        direct_verdict_timeout: Duration,
+        relay_verdict_timeout: Duration,
+    ) -> Result<SelectedPath, ConnectFailure> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(ConnectFailure {
+                termination: CarrierTermination {
+                    failure: HandshakeFailure::Unreachable,
+                    ..CarrierTermination::default()
+                },
+                verdict_probed: false,
+            });
+        }
+        let handle = match self.dial_explicit_slot().await {
+            Ok(handle) => handle,
+            Err(termination) => {
+                return Err(ConnectFailure {
+                    termination,
+                    verdict_probed: false,
+                });
+            }
+        };
+        let route = handle.route;
+        let verdict_timeout = match route {
+            SelectedPath::Direct => direct_verdict_timeout,
+            SelectedPath::Relay => relay_verdict_timeout,
+        };
+        if let Err(termination) = self.probe_verdict(&handle, verdict_timeout).await {
+            let still_primary = {
+                let mut slot = self.slot.lock().await;
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &handle))
+                {
+                    {
+                        let _last = self
+                            .last_termination
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        handle.is_primary.store(false, Ordering::SeqCst);
+                    }
+                    *slot = None;
+                    mark_carrier_dead(&self.status, &handle.status_identity);
+                    self.poisoned.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    if self.shut_down.load(Ordering::SeqCst) || slot.is_none() {
+                        self.poisoned.store(true, Ordering::SeqCst);
+                    }
+                    false
+                }
+            };
+            if still_primary {
+                self.teardown_handle(&handle).await;
+            }
+            return Err(ConnectFailure {
+                termination,
+                verdict_probed: still_primary,
+            });
+        }
+        {
+            let slot = self.slot.lock().await;
+            let still_active = !self.shut_down.load(Ordering::SeqCst)
+                && slot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &handle));
+            if !still_active {
+                if self.shut_down.load(Ordering::SeqCst) || slot.is_none() {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                }
+                drop(slot);
+                return Err(ConnectFailure {
+                    termination: CarrierTermination {
+                        failure: HandshakeFailure::Unreachable,
+                        ..CarrierTermination::default()
+                    },
+                    verdict_probed: false,
+                });
+            }
+            self.ever_connected.store(true, Ordering::SeqCst);
+            self.poisoned.store(false, Ordering::SeqCst);
+        }
+        Ok(route)
+    }
+
+    /// Tear down any active carrier and establish a fresh verified carrier.
+    pub(crate) async fn reconnect_and_verify(
+        &self,
+        direct_verdict_timeout: Duration,
+        relay_verdict_timeout: Duration,
+    ) -> Result<SelectedPath, ConnectFailure> {
+        self.shutdown_active_only().await;
+        self.connect_and_verify(direct_verdict_timeout, relay_verdict_timeout)
+            .await
+    }
+
+    /// Probe a newly dialed candidate direct carrier with a bounded verdict
+    /// `PING`/`PONG` before replacing the active carrier. If accepted, swaps
+    /// the new carrier into the active slot and moves the previous carrier into
+    /// tracked drain; on refusal/failure, leaves the existing relay carrier
+    /// untouched unless a terminal stop (`49` or `RefusalsExhausted`) latched.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "upgrade coordinates verdict probing, atomic primary promotion, keepalive sync, and draining teardown"
+    )]
+    pub(crate) async fn upgrade_with_dialed_carrier(
+        &self,
+        dialed: DialedCarrier,
+        verdict_timeout: Duration,
+    ) -> UpgradeVerdict {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return UpgradeVerdict::Unreachable;
+        }
+        if let Some(reason) = lock_status(&self.status).snapshot.terminal_reason {
+            return terminal_upgrade_verdict(reason);
+        }
+        let attempt = begin_carrier_attempt(&self.status);
+        let spawned_keepalive = *self
+            .keepalive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidate = self.spawn_carrier_handle(dialed, attempt, false, spawned_keepalive);
+        match self.probe_verdict(&candidate, verdict_timeout).await {
+            Ok(()) => {
+                self.prune_draining().await;
+                let promotion: Result<Option<Arc<CarrierHandle>>, UpgradeVerdict> = {
+                    let mut slot = self.slot.lock().await;
+                    if self.shut_down.load(Ordering::SeqCst) {
+                        Err(UpgradeVerdict::Unreachable)
+                    } else {
+                        let mut status = lock_status(&self.status);
+                        if let Some(reason) = status.snapshot.terminal_reason {
+                            Err(terminal_upgrade_verdict(reason))
+                        } else {
+                            let mut last = self
+                                .last_termination
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let already_terminated = !candidate.alive.load(Ordering::SeqCst)
+                                || candidate
+                                    .termination
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .is_some();
+                            if already_terminated {
+                                Err(UpgradeVerdict::Unreachable)
+                            } else {
+                                if let Some(prev_handle) = slot.as_ref() {
+                                    prev_handle.is_primary.store(false, Ordering::SeqCst);
+                                }
+                                *last = None;
+                                candidate.is_primary.store(true, Ordering::SeqCst);
+                                drop(last);
+                                let prev = slot.replace(candidate.clone());
+                                status.current_carrier = Some(candidate.status_identity.clone());
+                                status.snapshot.carrier_live = true;
+                                drop(status);
+                                let current_keepalive = *self
+                                    .keepalive
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if current_keepalive != spawned_keepalive {
+                                    let _ = candidate
+                                        .commands
+                                        .try_send(CarrierCommand::SetKeepalive(current_keepalive));
+                                }
+                                self.ever_connected.store(true, Ordering::SeqCst);
+                                self.poisoned.store(false, Ordering::SeqCst);
+                                Ok(prev)
+                            }
+                        }
+                    }
+                };
+                let previous = match promotion {
+                    Ok(prev) => prev,
+                    Err(verdict) => {
+                        self.teardown_handle(&candidate).await;
+                        return verdict;
+                    }
+                };
+                if let Some(prev) = previous {
+                    let _ = prev.commands.send(CarrierCommand::DrainWhenIdle).await;
+                    let mut draining = self.draining.lock().await;
+                    if self.shut_down.load(Ordering::SeqCst) {
+                        drop(draining);
+                        self.teardown_handle(&prev).await;
+                        return UpgradeVerdict::Unreachable;
+                    }
+                    draining.push(prev);
+                }
+                if self.shut_down.load(Ordering::SeqCst) {
+                    return UpgradeVerdict::Unreachable;
+                }
+                UpgradeVerdict::Upgraded
+            }
+            Err(term) => {
+                self.teardown_handle(&candidate).await;
+                match term.failure {
+                    HandshakeFailure::TlsAccessDenied => {
+                        self.shutdown_active_only().await;
+                        self.poisoned.store(true, Ordering::SeqCst);
+                        UpgradeVerdict::AccessDenied
+                    }
+                    HandshakeFailure::TlsCertificateUnknown => UpgradeVerdict::CertificateUnknown,
+                    HandshakeFailure::TlsRefused => {
+                        let stopped = lock_status(&self.status).snapshot.terminal_reason;
+                        if stopped.is_some() {
+                            self.shutdown_active_only().await;
+                            self.poisoned.store(true, Ordering::SeqCst);
+                        }
+                        UpgradeVerdict::Refused {
+                            alert_code: term.alert_code,
+                            stopped,
+                        }
+                    }
+                    HandshakeFailure::Unreachable | HandshakeFailure::UnknownJournal => {
+                        UpgradeVerdict::Unreachable
+                    }
+                }
+            }
+        }
+    }
+
+    async fn probe_verdict(
+        &self,
+        handle: &Arc<CarrierHandle>,
+        verdict_timeout: Duration,
+    ) -> Result<(), CarrierTermination> {
+        let handle_term = || {
+            let local = *handle
+                .termination
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            local
+                .or_else(|| {
+                    handle
+                        .is_primary
+                        .load(Ordering::SeqCst)
+                        .then(|| self.last_termination())
+                        .flatten()
+                })
+                .unwrap_or_default()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if handle
+            .commands
+            .send(CarrierCommand::ProbeVerdict { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return Err(handle_term());
+        }
+        match tokio::time::timeout(verdict_timeout, reply_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(term))) => Err(term),
+            Ok(Err(_)) => Err(handle_term()),
+            Err(_) => {
+                let term = CarrierTermination {
+                    failure: HandshakeFailure::Unreachable,
+                    timed_out: true,
+                    ..CarrierTermination::default()
+                };
+                {
+                    let mut last = self
+                        .last_termination
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *handle
+                        .termination
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(term);
+                    if handle.is_primary.load(Ordering::SeqCst) {
+                        *last = Some(term);
+                    }
+                }
+                Err(term)
+            }
+        }
+    }
+
+    async fn dial_explicit_slot(&self) -> Result<Arc<CarrierHandle>, CarrierTermination> {
+        let mut slot = self.slot.lock().await;
+        if self.shut_down.load(Ordering::SeqCst) {
+            self.poisoned.store(true, Ordering::SeqCst);
+            return Err(CarrierTermination {
+                failure: HandshakeFailure::Unreachable,
+                ..CarrierTermination::default()
+            });
+        }
+        if let Some(reason) = lock_status(&self.status).snapshot.terminal_reason {
+            self.poisoned.store(true, Ordering::SeqCst);
+            let failure = match reason {
+                HandshakeStop::TlsAccessDenied => HandshakeFailure::TlsAccessDenied,
+                HandshakeStop::RefusalsExhausted => HandshakeFailure::TlsRefused,
+            };
+            return Err(CarrierTermination {
+                failure,
+                alert_code: (reason == HandshakeStop::TlsAccessDenied).then_some(49),
+                ..CarrierTermination::default()
+            });
+        }
+        if let Some(handle) = slot.as_ref()
+            && handle.alive.load(Ordering::SeqCst)
+        {
+            return Ok(handle.clone());
+        }
+        if let Some(handle) = slot.as_ref() {
+            mark_carrier_dead(&self.status, &handle.status_identity);
+        }
+        let attempt = begin_carrier_attempt(&self.status);
+        let dialed = match self.opener.dial_carrier().await {
+            Ok(dialed) => dialed,
+            Err(error) => {
+                self.poisoned.store(true, Ordering::SeqCst);
+                let failure = HandshakeFailure::classify(&error);
+                record_carrier_failure(&self.status, attempt, failure);
+                let term = termination_from_dial_error(&error);
+                *self
+                    .last_termination
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(term);
+                return Err(term);
+            }
+        };
+        if self.shut_down.load(Ordering::SeqCst) {
+            self.poisoned.store(true, Ordering::SeqCst);
+            return Err(CarrierTermination {
+                failure: HandshakeFailure::Unreachable,
+                ..CarrierTermination::default()
+            });
+        }
+        let mut status = lock_status(&self.status);
+        if let Some(reason) = status.snapshot.terminal_reason {
+            drop(status);
+            self.poisoned.store(true, Ordering::SeqCst);
+            let failure = match reason {
+                HandshakeStop::TlsAccessDenied => HandshakeFailure::TlsAccessDenied,
+                HandshakeStop::RefusalsExhausted => HandshakeFailure::TlsRefused,
+            };
+            return Err(CarrierTermination {
+                failure,
+                alert_code: (reason == HandshakeStop::TlsAccessDenied).then_some(49),
+                ..CarrierTermination::default()
+            });
+        }
+        {
+            let mut last = self
+                .last_termination
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(prev) = slot.as_ref() {
+                prev.is_primary.store(false, Ordering::SeqCst);
+            }
+            *last = None;
+        }
+        let keepalive = *self
+            .keepalive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handle = self.spawn_carrier_handle(dialed, attempt, true, keepalive);
+        *slot = Some(handle.clone());
+        status.current_carrier = Some(handle.status_identity.clone());
+        status.snapshot.carrier_live = true;
+        drop(status);
+        Ok(handle)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn open_stream(
         &self,
         method: &str,
@@ -356,7 +1056,33 @@ impl MuxCarrier {
         upstream_headers: &[(String, String)],
         declared_body_len: usize,
     ) -> Result<OpenedStream, TransportError> {
-        let headers = self.opener.proxy_headers(upstream_headers)?;
+        self.open_stream_u64(
+            method,
+            target,
+            upstream_headers,
+            declared_body_len as u64,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_stream_u64(
+        &self,
+        method: &str,
+        target: &str,
+        upstream_headers: &[(String, String)],
+        declared_body_len: u64,
+        omit_default_accept: bool,
+    ) -> Result<OpenedStream, TransportError> {
+        let headers = match self.opener.proxy_headers(upstream_headers) {
+            Ok(headers) => headers,
+            Err(error) => {
+                self.stats
+                    .stream_open_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
         let (body_tx, body_rx) = mpsc::channel(BODY_QUEUE);
         let budget = BodyBudget::new();
         let command = OpenStreamInput {
@@ -364,15 +1090,26 @@ impl MuxCarrier {
             target: target.to_string(),
             headers,
             declared_body_len,
+            omit_default_accept,
             body: body_rx,
             budget: budget.clone(),
         };
 
+        let max_attempts = if self.options.no_redial_on_drop { 1 } else { 2 };
         let mut input = command;
-        for attempt in 0..2 {
-            let handle = self.get_or_dial().await?;
+        for attempt in 0..max_attempts {
+            let handle = match self.get_or_dial().await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.stats
+                        .stream_open_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(error);
+                }
+            };
             match self.try_open(&handle, input).await {
                 Ok(response) => {
+                    self.activity.note_outbound();
                     let body = BodyTx::new(
                         body_tx,
                         budget,
@@ -381,10 +1118,18 @@ impl MuxCarrier {
                     );
                     return Ok(OpenedStream { body, response });
                 }
-                Err(OpenFailure::Transport(error)) => return Err(error),
+                Err(OpenFailure::Transport(error)) => {
+                    self.stats
+                        .stream_open_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(error);
+                }
                 Err(OpenFailure::Dead(returned)) => {
                     self.clear_handle(&handle).await;
-                    if attempt == 1 {
+                    if attempt + 1 >= max_attempts {
+                        self.stats
+                            .stream_open_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         return Err(TransportError::Io(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "carrier coordinator stopped",
@@ -394,29 +1139,142 @@ impl MuxCarrier {
                 }
             }
         }
+        self.stats
+            .stream_open_failures
+            .fetch_add(1, Ordering::Relaxed);
         Err(TransportError::Io(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "carrier coordinator stopped",
         )))
     }
 
-    pub(crate) async fn shutdown(&self) {
-        let handle = self.slot.lock().await.take();
-        if let Some(handle) = handle {
-            handle.alive.store(false, Ordering::SeqCst);
-            mark_carrier_dead(&self.status, &handle.status_identity);
-            let _ = handle.commands.send(CarrierCommand::Shutdown).await;
-            if let Some(tasks) = handle.tasks.lock().await.take() {
-                tasks.writer.abort();
-                tasks.coordinator.abort();
-                let _ = tasks.writer.await;
-                let _ = tasks.coordinator.await;
-            }
+    async fn prune_draining(&self) {
+        let mut draining = self.draining.lock().await;
+        draining.retain(|handle| handle.alive.load(Ordering::SeqCst));
+    }
+
+    async fn teardown_handle(&self, handle: &Arc<CarrierHandle>) {
+        handle.alive.store(false, Ordering::SeqCst);
+        mark_carrier_dead(&self.status, &handle.status_identity);
+        let _ = handle.commands.send(CarrierCommand::Shutdown).await;
+        if let Some(tasks) = handle.tasks.lock().await.take() {
+            tasks.writer.abort();
+            tasks.coordinator.abort();
+            let _ = tasks.writer.await;
+            let _ = tasks.coordinator.await;
         }
+    }
+
+    async fn shutdown_active_only(&self) {
+        let handle = {
+            let mut slot = self.slot.lock().await;
+            let handle = slot.take();
+            if let Some(ref current) = handle {
+                let _last = self
+                    .last_termination
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                current.is_primary.store(false, Ordering::SeqCst);
+            }
+            handle
+        };
+        if let Some(handle) = handle {
+            self.teardown_handle(&handle).await;
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.shut_down.store(true, Ordering::SeqCst);
+        self.poisoned.store(true, Ordering::SeqCst);
+        self.shutdown_active_only().await;
+        let draining: Vec<Arc<CarrierHandle>> = {
+            let mut list = self.draining.lock().await;
+            std::mem::take(&mut *list)
+        };
+        for handle in draining {
+            self.teardown_handle(&handle).await;
+        }
+    }
+
+    fn spawn_carrier_handle(
+        &self,
+        dialed: DialedCarrier,
+        attempt: u64,
+        mark_poison_on_drop: bool,
+        keepalive: KeepalivePolicy,
+    ) -> Arc<CarrierHandle> {
+        let (stream, kind) = dialed.into_parts();
+        let route = match &kind {
+            CarrierKind::Lan => SelectedPath::Direct,
+            CarrierKind::Relay { .. } => SelectedPath::Relay,
+        };
+        let (read, write) = split(stream);
+        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
+        let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE);
+        let (writer_events_tx, writer_events_rx) = mpsc::unbounded_channel();
+        let (body_ready_tx, body_ready_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let status_identity = Arc::new(());
+        let acceptance = Arc::new(CarrierAcceptance::default());
+        let writer = tokio::spawn(writer_task(
+            write,
+            writer_rx,
+            writer_events_tx,
+            kind.clone(),
+            CarrierLiveGuard::new(alive.clone(), self.status.clone(), status_identity.clone())
+                .with_acceptance(acceptance.clone(), attempt),
+        ));
+        let is_primary = Arc::new(AtomicBool::new(mark_poison_on_drop));
+        let handle_termination = Arc::new(std::sync::Mutex::new(None));
+        let coordinator = tokio::spawn(coordinator_task(
+            read,
+            CoordinatorChannels {
+                commands: commands_rx,
+                command_sender: commands_tx.clone(),
+                body_ready: body_ready_rx,
+                cancels: cancel_rx,
+                cancel_sender: cancel_tx.clone(),
+                writer_tx,
+                writer_events: writer_events_rx,
+            },
+            kind,
+            keepalive,
+            self.options.streaming_session,
+            CoordinatorRuntimeHooks {
+                activity: self.activity.clone(),
+                stats: self.stats.clone(),
+                last_termination: self.last_termination.clone(),
+                handle_termination: handle_termination.clone(),
+                event_sink: self.options.event_sink.clone(),
+                is_primary: is_primary.clone(),
+            },
+            CarrierLiveGuard::new(alive.clone(), self.status.clone(), status_identity.clone())
+                .with_acceptance(acceptance, attempt),
+        ));
+        Arc::new(CarrierHandle {
+            commands: commands_tx,
+            body_ready: body_ready_tx,
+            alive,
+            status_identity,
+            route,
+            is_primary,
+            termination: handle_termination,
+            tasks: Mutex::new(Some(CarrierTasks {
+                writer,
+                coordinator,
+            })),
+        })
     }
 
     async fn get_or_dial(&self) -> Result<Arc<CarrierHandle>, TransportError> {
         let mut slot = self.slot.lock().await;
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "carrier shut down",
+            )));
+        }
         if let Some(reason) = lock_status(&self.status).snapshot.terminal_reason {
             return Err(reason.error());
         }
@@ -427,6 +1285,18 @@ impl MuxCarrier {
         }
         if let Some(handle) = slot.as_ref() {
             mark_carrier_dead(&self.status, &handle.status_identity);
+        }
+
+        if self.options.no_redial_on_drop
+            && (self.ever_connected.load(Ordering::SeqCst)
+                || self.poisoned.load(Ordering::SeqCst)
+                || slot.is_some())
+        {
+            self.poisoned.store(true, Ordering::SeqCst);
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "carrier dropped and auto-redial is disabled",
+            )));
         }
 
         #[cfg(test)]
@@ -442,64 +1312,51 @@ impl MuxCarrier {
         let dialed = match self.opener.dial_carrier().await {
             Ok(dialed) => dialed,
             Err(error) => {
+                if self.options.no_redial_on_drop {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                }
                 record_carrier_failure(&self.status, attempt, HandshakeFailure::classify(&error));
+                *self
+                    .last_termination
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(termination_from_dial_error(&error));
                 return Err(error);
             }
         };
-        let (stream, kind) = dialed.into_parts();
-        let (read, write) = split(stream);
-        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
-        let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE);
-        let (writer_events_tx, writer_events_rx) = mpsc::unbounded_channel();
-        let (body_ready_tx, body_ready_rx) = mpsc::unbounded_channel();
-        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
-        let alive = Arc::new(AtomicBool::new(true));
-        let status_identity = Arc::new(());
-        let acceptance = Arc::new(CarrierAcceptance::default());
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(TransportError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "carrier shut down",
+            )));
+        }
         let mut status = lock_status(&self.status);
         if let Some(reason) = status.snapshot.terminal_reason {
             drop(status);
             return Err(reason.error());
         }
-        let writer = tokio::spawn(writer_task(
-            write,
-            writer_rx,
-            writer_events_tx,
-            kind.clone(),
-            CarrierLiveGuard::new(alive.clone(), self.status.clone(), status_identity.clone())
-                .with_acceptance(acceptance.clone(), attempt),
-        ));
-        let coordinator = tokio::spawn(coordinator_task(
-            read,
-            CoordinatorChannels {
-                commands: commands_rx,
-                command_sender: commands_tx.clone(),
-                body_ready: body_ready_rx,
-                cancels: cancel_rx,
-                cancel_sender: cancel_tx.clone(),
-                writer_tx,
-                writer_events: writer_events_rx,
-            },
-            kind,
-            self.keepalive,
-            CarrierLiveGuard::new(alive.clone(), self.status.clone(), status_identity.clone())
-                .with_acceptance(acceptance, attempt),
-        ));
-        let handle = Arc::new(CarrierHandle {
-            commands: commands_tx,
-            body_ready: body_ready_tx,
-            alive: alive.clone(),
-            status_identity: status_identity.clone(),
-            tasks: Mutex::new(Some(CarrierTasks {
-                writer,
-                coordinator,
-            })),
-        });
+        {
+            let mut last = self
+                .last_termination
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(prev) = slot.as_ref() {
+                prev.is_primary.store(false, Ordering::SeqCst);
+            }
+            *last = None;
+        }
+        let keepalive = *self
+            .keepalive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handle = self.spawn_carrier_handle(dialed, attempt, true, keepalive);
 
         *slot = Some(handle.clone());
-        status.current_carrier = Some(status_identity);
+        status.current_carrier = Some(handle.status_identity.clone());
         status.snapshot.carrier_live = true;
         drop(status);
+        self.ever_connected.store(true, Ordering::SeqCst);
+        self.poisoned.store(false, Ordering::SeqCst);
         Ok(handle)
     }
 
@@ -544,8 +1401,18 @@ impl MuxCarrier {
             .map(|current| Arc::ptr_eq(current, handle))
             .unwrap_or(false)
         {
+            {
+                let _last = self
+                    .last_termination
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                handle.is_primary.store(false, Ordering::SeqCst);
+            }
             *slot = None;
             mark_carrier_dead(&self.status, &handle.status_identity);
+            if self.options.no_redial_on_drop {
+                self.poisoned.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -560,6 +1427,9 @@ pub(crate) struct CarrierHandle {
     body_ready: mpsc::UnboundedSender<u32>,
     alive: Arc<AtomicBool>,
     status_identity: Arc<()>,
+    route: SelectedPath,
+    is_primary: Arc<AtomicBool>,
+    termination: Arc<std::sync::Mutex<Option<CarrierTermination>>>,
     tasks: Mutex<Option<CarrierTasks>>,
 }
 
@@ -634,6 +1504,10 @@ impl CarrierAcceptance {
         self.0.load(Ordering::SeqCst) == Self::PENDING
     }
 
+    fn is_accepted(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::ACCEPTED
+    }
+
     fn resolve(&self, outcome: u8) -> bool {
         self.0
             .compare_exchange(Self::PENDING, outcome, Ordering::SeqCst, Ordering::SeqCst)
@@ -648,50 +1522,186 @@ impl Drop for CarrierLiveGuard {
     }
 }
 
+/// Rich event stream consumed by [`crate::session::SplSession`].
+#[derive(Debug)]
+pub(crate) enum RichStreamItem {
+    Head { head: HttpHead, reason: String },
+    EarlyFinal { head: HttpHead, reason: String },
+    Body(Vec<u8>),
+    Trailers(Vec<(String, String)>),
+    Close,
+    PeerReset(PeerResetReason),
+    Eof,
+    CarrierFailed(CarrierTermination),
+}
+
 pub(crate) struct StreamRx {
     stream_id: u32,
     rx: mpsc::Receiver<DeliveryEvent>,
     commands: mpsc::Sender<CarrierCommand>,
     cancel: mpsc::UnboundedSender<u32>,
+    handle_termination: Arc<std::sync::Mutex<Option<CarrierTermination>>>,
     terminal: bool,
     early_final_status: Option<u16>,
     certificate_unknown: bool,
 }
 
 impl StreamRx {
+    pub(crate) fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    pub(crate) fn cancel_sender(&self) -> mpsc::UnboundedSender<u32> {
+        self.cancel.clone()
+    }
+
     pub(crate) async fn recv(&mut self) -> Option<StreamItem> {
+        loop {
+            let Some(delivery) = self.rx.recv().await else {
+                if !self.terminal
+                    && let Some(term) = *self
+                        .handle_termination
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    && term.failure == HandshakeFailure::TlsCertificateUnknown
+                {
+                    self.certificate_unknown = true;
+                }
+                self.terminal = true;
+                return None;
+            };
+            let event = match delivery {
+                DeliveryEvent::Stream(event) => event,
+                DeliveryEvent::HeadWithReason { head, .. } => StreamEvent {
+                    item: StreamItem::Head(head),
+                    wire_cost: 0,
+                },
+                DeliveryEvent::Trailers(_) => {
+                    // Legacy loopback proxy does not forward HTTP trailers;
+                    // continue to the following Close event.
+                    let _ = self
+                        .commands
+                        .send(CarrierCommand::Consume {
+                            stream_id: self.stream_id,
+                            bytes: 0,
+                        })
+                        .await;
+                    continue;
+                }
+                DeliveryEvent::PeerReset(reason) => {
+                    let legacy = match reason {
+                        PeerResetReason::ProtocolError => ResetReason::ProtocolError,
+                        PeerResetReason::FlowControlError => ResetReason::FlowControlError,
+                        PeerResetReason::InternalError
+                        | PeerResetReason::Cancel
+                        | PeerResetReason::StreamLimitExceeded
+                        | PeerResetReason::Unspecified(_) => ResetReason::Unspecified,
+                    };
+                    StreamEvent {
+                        item: StreamItem::End(StreamEnd::Reset(legacy)),
+                        wire_cost: 0,
+                    }
+                }
+                DeliveryEvent::EarlyFinal { head, .. } => {
+                    self.terminal = true;
+                    self.early_final_status = Some(head.status);
+                    return Some(StreamItem::Head(head));
+                }
+                DeliveryEvent::CarrierFailed(term) => {
+                    self.terminal = true;
+                    if term.failure == HandshakeFailure::TlsCertificateUnknown {
+                        self.certificate_unknown = true;
+                    }
+                    return None;
+                }
+            };
+            debug_assert!(event.wire_cost == 0 || matches!(event.item, StreamItem::Body(_)));
+            let _ = self
+                .commands
+                .send(CarrierCommand::Consume {
+                    stream_id: self.stream_id,
+                    bytes: event.wire_cost,
+                })
+                .await;
+            if matches!(event.item, StreamItem::End(_)) {
+                self.terminal = true;
+            }
+            return Some(event.item);
+        }
+    }
+
+    pub(crate) async fn recv_rich(&mut self) -> Option<RichStreamItem> {
         let Some(delivery) = self.rx.recv().await else {
+            if !self.terminal {
+                self.terminal = true;
+                if let Some(term) = *self
+                    .handle_termination
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    && (term.failure == HandshakeFailure::TlsCertificateUnknown
+                        || term.alert_code.is_some()
+                        || term.relay_error.is_some())
+                {
+                    if term.failure == HandshakeFailure::TlsCertificateUnknown {
+                        self.certificate_unknown = true;
+                    }
+                    return Some(RichStreamItem::CarrierFailed(term));
+                }
+            }
             self.terminal = true;
             return None;
         };
-        let event = match delivery {
-            DeliveryEvent::Stream(event) => event,
-            DeliveryEvent::EarlyFinal(head) => {
+        let (wire_cost, item, ended) = match delivery {
+            DeliveryEvent::Stream(event) => match event.item {
+                StreamItem::Head(head) => (
+                    event.wire_cost,
+                    RichStreamItem::Head {
+                        head,
+                        reason: String::new(),
+                    },
+                    false,
+                ),
+                StreamItem::Body(bytes) => (event.wire_cost, RichStreamItem::Body(bytes), false),
+                StreamItem::End(StreamEnd::Close) => (event.wire_cost, RichStreamItem::Close, true),
+                StreamItem::End(StreamEnd::Eof) => (event.wire_cost, RichStreamItem::Eof, true),
+                StreamItem::End(StreamEnd::Reset(r)) => {
+                    let peer = match r {
+                        ResetReason::ProtocolError => PeerResetReason::ProtocolError,
+                        ResetReason::FlowControlError => PeerResetReason::FlowControlError,
+                        ResetReason::Unspecified => PeerResetReason::Unspecified(0xff),
+                    };
+                    (event.wire_cost, RichStreamItem::PeerReset(peer), true)
+                }
+            },
+            DeliveryEvent::HeadWithReason { head, reason } => {
+                (0, RichStreamItem::Head { head, reason }, false)
+            }
+            DeliveryEvent::EarlyFinal { head, reason } => {
                 self.terminal = true;
                 self.early_final_status = Some(head.status);
-                return Some(StreamItem::Head(head));
+                return Some(RichStreamItem::EarlyFinal { head, reason });
             }
-            DeliveryEvent::CertificateUnknown => {
+            DeliveryEvent::Trailers(trailers) => (0, RichStreamItem::Trailers(trailers), false),
+            DeliveryEvent::PeerReset(reason) => (0, RichStreamItem::PeerReset(reason), true),
+            DeliveryEvent::CarrierFailed(term) => {
                 self.terminal = true;
-                self.certificate_unknown = true;
-                return None;
+                if term.failure == HandshakeFailure::TlsCertificateUnknown {
+                    self.certificate_unknown = true;
+                }
+                return Some(RichStreamItem::CarrierFailed(term));
             }
         };
-        debug_assert!(event.wire_cost == 0 || matches!(event.item, StreamItem::Body(_)));
-        // Every drain wakes the coordinator, including zero-cost Head and End
-        // events. A full per-stream delivery queue may have a bounded pending
-        // event waiting for exactly this newly available slot.
         let _ = self
             .commands
             .send(CarrierCommand::Consume {
                 stream_id: self.stream_id,
-                bytes: event.wire_cost,
+                bytes: wire_cost,
             })
             .await;
-        if matches!(event.item, StreamItem::End(_)) {
+        if ended {
             self.terminal = true;
         }
-        Some(event.item)
+        Some(item)
     }
 
     pub(crate) fn early_final_status(&self) -> Option<u16> {
@@ -726,6 +1736,7 @@ impl Drop for StreamRx {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct KeepaliveConfig {
     interval: Duration,
@@ -733,6 +1744,7 @@ pub(crate) struct KeepaliveConfig {
     max_missed: u32,
 }
 
+#[cfg(test)]
 impl Default for KeepaliveConfig {
     fn default() -> Self {
         Self {
@@ -747,7 +1759,8 @@ struct OpenStreamInput {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
-    declared_body_len: usize,
+    declared_body_len: u64,
+    omit_default_accept: bool,
     body: mpsc::Receiver<BodyChunk>,
     budget: Arc<BodyBudget>,
 }
@@ -793,31 +1806,41 @@ enum CarrierCommand {
         stream_id: u32,
         bytes: u64,
     },
+    SetKeepalive(KeepalivePolicy),
+    ProbeVerdict {
+        reply: oneshot::Sender<Result<(), CarrierTermination>>,
+    },
+    DrainWhenIdle,
     Shutdown,
 }
 
 enum DeliveryEvent {
     Stream(StreamEvent),
-    EarlyFinal(HttpHead),
-    CertificateUnknown,
+    HeadWithReason { head: HttpHead, reason: String },
+    EarlyFinal { head: HttpHead, reason: String },
+    Trailers(Vec<(String, String)>),
+    PeerReset(PeerResetReason),
+    CarrierFailed(CarrierTermination),
 }
 
 struct StreamState {
     upload: WindowedUpload,
-    declared_body_len: usize,
-    received_body_len: usize,
+    declared_body_len: u64,
+    received_body_len: u64,
     body: mpsc::Receiver<BodyChunk>,
     budget: Arc<BodyBudget>,
     staged_leases: VecDeque<BodyLease>,
     delivery: mpsc::Sender<DeliveryEvent>,
     pending_delivery: VecDeque<DeliveryEvent>,
     ready_queued: bool,
+    activity: Arc<ActivityTracker>,
 }
 
 impl Drop for StreamState {
     fn drop(&mut self) {
         self.body.close();
         self.budget.close();
+        self.activity.note_stream_closed();
     }
 }
 
@@ -833,7 +1856,7 @@ struct WriterPacket {
 
 enum WriterEvent {
     Drained,
-    Stopped(Option<TransportError>),
+    Stopped(Option<(TransportError, Option<u8>)>),
 }
 
 struct CoordinatorWriter {
@@ -884,6 +1907,15 @@ struct CoordinatorChannels {
     writer_events: mpsc::UnboundedReceiver<WriterEvent>,
 }
 
+struct CoordinatorRuntimeHooks {
+    activity: Arc<ActivityTracker>,
+    stats: Arc<CarrierStats>,
+    last_termination: Arc<std::sync::Mutex<Option<CarrierTermination>>>,
+    handle_termination: Arc<std::sync::Mutex<Option<CarrierTermination>>>,
+    event_sink: Option<CarrierEventSink>,
+    is_primary: Arc<AtomicBool>,
+}
+
 async fn writer_task(
     mut write: CarrierWrite,
     mut rx: mpsc::Receiver<WriterPacket>,
@@ -919,13 +1951,15 @@ async fn writer_task(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the copied coordinator keeps its single event loop and ordering invariants together"
+    reason = "the coordinator keeps its single event loop, keepalive timer, verdict probe, and ordering invariants together"
 )]
 async fn coordinator_task(
     mut read: CarrierRead,
     channels: CoordinatorChannels,
     kind: CarrierKind,
-    keepalive: KeepaliveConfig,
+    mut keepalive: KeepalivePolicy,
+    streaming_session: bool,
+    hooks: CoordinatorRuntimeHooks,
     carrier_guard: CarrierLiveGuard,
 ) {
     let CoordinatorChannels {
@@ -937,18 +1971,25 @@ async fn coordinator_task(
         writer_tx,
         mut writer_events,
     } = channels;
-    let mut demux = CarrierDemux::new();
+    let mut demux = if streaming_session {
+        CarrierDemux::new_streaming_session()
+    } else {
+        CarrierDemux::new()
+    };
     let mut dialer = FrameDialer::default();
     let mut streams: HashMap<u32, StreamState> = HashMap::new();
     let mut ready = VecDeque::new();
     let mut writer = CoordinatorWriter::new(writer_tx);
     let mut buf = vec![0u8; READ_BUF_BYTES];
-    let mut interval = tokio::time::interval(keepalive.interval);
+    let mut interval = tokio::time::interval(keepalive.interval.max(Duration::from_millis(1)));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval.tick().await;
+    let mut keepalive_enabled = keepalive.run_on_relay || matches!(kind, CarrierKind::Lan);
     let mut outstanding: Option<OutstandingProbe> = None;
     let mut missed = 0u32;
     let mut next_nonce = 1u64;
+    let mut verdict_waiters: Vec<oneshot::Sender<Result<(), CarrierTermination>>> = Vec::new();
+    let mut draining_mode = false;
 
     loop {
         let step = tokio::select! {
@@ -956,9 +1997,11 @@ async fn coordinator_task(
                 match read_result {
                     Ok(0) => {
                         carrier_guard.failed_before_acceptance(HandshakeFailure::Unreachable);
-                        CoordinatorStep::Stop
+                        let term = build_termination(&kind, None, None);
+                        CoordinatorStep::StopWith(Some(term))
                     }
                     Ok(n) => {
+                        hooks.activity.note_inbound();
                         carrier_guard.accepted();
                         match handle_read(
                             &mut demux,
@@ -968,20 +2011,23 @@ async fn coordinator_task(
                             &buf[..n],
                             &mut outstanding,
                             &mut missed,
+                            &hooks,
                         ) {
                             Ok(()) => {
                                 outstanding = None;
                                 missed = 0;
+                                for waiter in verdict_waiters.drain(..) {
+                                    let _ = waiter.send(Ok(()));
+                                }
                                 CoordinatorStep::Continue
                             }
-                            Err(error) => CoordinatorStep::Error(error),
+                            Err(error) => CoordinatorStep::Error(error, None),
                         }
                     }
-                    Err(error) => classify_carrier_tls_alert(&error, &kind, &carrier_guard, CarrierSide::Reader)
-                        .map_or_else(
-                            || CoordinatorStep::Error(writer_error("carrier read failed")),
-                            CoordinatorStep::Error,
-                        ),
+                    Err(error) => match classify_carrier_tls_alert(&error, &kind, &carrier_guard, CarrierSide::Reader) {
+                        Some((refusal, alert_code)) => CoordinatorStep::Error(refusal, alert_code),
+                        None => CoordinatorStep::Error(writer_error("carrier read failed"), None),
+                    },
                 }
             }
             command = commands.recv() => {
@@ -1000,11 +2046,13 @@ async fn coordinator_task(
                             &mut ready,
                             command_sender.clone(),
                             cancel_sender.clone(),
+                            hooks.activity.clone(),
+                            hooks.handle_termination.clone(),
                         );
                         let stream_id = rx.stream_id;
                         if let Err(error) = pump_ready(&mut writer, &mut streams, &mut ready) {
                             let _ = reply.send(Err(error));
-                            CoordinatorStep::Error(writer_error("carrier upload pump failed"))
+                            CoordinatorStep::Error(writer_error("carrier upload pump failed"), None)
                         } else if reply.send(Ok(rx)).is_err() {
                             match reset_active_stream(
                                 stream_id,
@@ -1013,7 +2061,7 @@ async fn coordinator_task(
                                 &mut writer,
                             ) {
                                 Ok(()) => CoordinatorStep::Continue,
-                                Err(error) => CoordinatorStep::Error(error),
+                                Err(error) => CoordinatorStep::Error(error, None),
                             }
                         } else {
                             CoordinatorStep::Continue
@@ -1022,14 +2070,69 @@ async fn coordinator_task(
                     Some(CarrierCommand::Consume { stream_id, bytes }) => {
                         match consume_stream(stream_id, bytes, &mut demux, &mut writer) {
                             Ok(()) => CoordinatorStep::Continue,
-                            Err(error) => CoordinatorStep::Error(error),
+                            Err(error) => CoordinatorStep::Error(error, None),
                         }
                     }
-                    Some(CarrierCommand::Shutdown) | None => CoordinatorStep::Stop,
+                    Some(CarrierCommand::SetKeepalive(new_policy)) => {
+                        keepalive = new_policy;
+                        keepalive_enabled = keepalive.run_on_relay || matches!(kind, CarrierKind::Lan);
+                        interval = tokio::time::interval(keepalive.interval.max(Duration::from_millis(1)));
+                        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                        interval.tick().await;
+                        if let Some(probe) = outstanding.as_mut() {
+                            let clamped = Instant::now() + keepalive.deadline;
+                            if probe.deadline > clamped {
+                                probe.deadline = clamped;
+                            }
+                        }
+                        if !keepalive_enabled {
+                            outstanding = None;
+                            missed = 0;
+                        }
+                        CoordinatorStep::Continue
+                    }
+                    Some(CarrierCommand::ProbeVerdict { reply }) => {
+                        if carrier_guard.acceptance.is_accepted() {
+                            let _ = reply.send(Ok(()));
+                            CoordinatorStep::Continue
+                        } else if carrier_guard.acceptance.is_pending() {
+                            let first_probe = verdict_waiters.is_empty();
+                            verdict_waiters.push(reply);
+                            if first_probe {
+                                let nonce = next_nonce.to_be_bytes();
+                                next_nonce = next_nonce.saturating_add(1);
+                                match Frame::control_ping(nonce)
+                                    .encode()
+                                    .map_err(|e| TransportError::Mux(MuxError::Frame(e)))
+                                    .and_then(|frame| send_writer(&mut writer, frame, Vec::new()))
+                                {
+                                    Ok(()) => CoordinatorStep::Continue,
+                                    Err(error) => CoordinatorStep::Error(error, None),
+                                }
+                            } else {
+                                CoordinatorStep::Continue
+                            }
+                        } else {
+                            // Writer already transitioned acceptance to FAILED; queue waiter
+                            // without sending PING so pending teardown returns the exact error.
+                            verdict_waiters.push(reply);
+                            CoordinatorStep::Continue
+                        }
+                    }
+                    Some(CarrierCommand::DrainWhenIdle) => {
+                        draining_mode = true;
+                        if streams.is_empty() {
+                            CoordinatorStep::StopWith(None)
+                        } else {
+                            CoordinatorStep::Continue
+                        }
+                    }
+                    Some(CarrierCommand::Shutdown) | None => CoordinatorStep::StopWith(None),
                 }
             }
             stream_id = body_ready.recv() => {
                 if let Some(stream_id) = stream_id {
+                    hooks.activity.note_outbound();
                     let mut result = receive_body(
                         stream_id,
                         &mut demux,
@@ -1053,7 +2156,7 @@ async fn coordinator_task(
                     }
                     match result {
                         Ok(()) => CoordinatorStep::Continue,
-                        Err(error) => CoordinatorStep::Error(error),
+                        Err(error) => CoordinatorStep::Error(error, None),
                     }
                 } else {
                     CoordinatorStep::Continue
@@ -1063,7 +2166,7 @@ async fn coordinator_task(
                 if let Some(stream_id) = stream_id {
                     match reset_active_stream(stream_id, &mut demux, &mut streams, &mut writer) {
                         Ok(()) => CoordinatorStep::Continue,
-                        Err(error) => CoordinatorStep::Error(error),
+                        Err(error) => CoordinatorStep::Error(error, None),
                     }
                 } else {
                     CoordinatorStep::Continue
@@ -1075,16 +2178,18 @@ async fn coordinator_task(
                         writer.drained();
                         CoordinatorStep::Continue
                     }
-                    Some(WriterEvent::Stopped(Some(error))) => CoordinatorStep::Error(error),
+                    Some(WriterEvent::Stopped(Some((error, alert_code)))) => {
+                        CoordinatorStep::Error(error, alert_code)
+                    }
                     Some(WriterEvent::Stopped(None)) | None => {
-                        CoordinatorStep::Error(writer_error("carrier writer stopped"))
+                        CoordinatorStep::Error(writer_error("carrier writer stopped"), None)
                     }
                 }
             }
-            _ = interval.tick() => {
+            _ = interval.tick(), if keepalive_enabled => {
                 match handle_keepalive(&mut writer, &mut outstanding, &mut missed, &mut next_nonce, keepalive) {
                     Ok(()) => CoordinatorStep::Continue,
-                    Err(()) => CoordinatorStep::Error(writer_error("carrier keepalive failed")),
+                    Err(()) => CoordinatorStep::Error(writer_error("carrier keepalive failed"), None),
                 }
             }
         };
@@ -1092,24 +2197,58 @@ async fn coordinator_task(
         let failure = match step {
             CoordinatorStep::Continue => {
                 match flush_pending_deliveries(&mut demux, &mut streams, &mut writer) {
-                    Ok(()) => pump_ready(&mut writer, &mut streams, &mut ready).err(),
-                    Err(error) => Some(error),
+                    Ok(()) => {
+                        if draining_mode && streams.is_empty() {
+                            break;
+                        }
+                        pump_ready(&mut writer, &mut streams, &mut ready)
+                            .err()
+                            .map(|err| (err, None))
+                    }
+                    Err(error) => Some((error, None)),
                 }
             }
-            CoordinatorStep::Stop => {
-                fanout_eof(&mut streams);
+            CoordinatorStep::StopWith(term) => {
+                if let Some(term) = term {
+                    mark_carrier_dead(&carrier_guard.status, &carrier_guard.status_identity);
+                    record_termination_hooks(&hooks, &term);
+                    for waiter in verdict_waiters.drain(..) {
+                        let _ = waiter.send(Err(term));
+                    }
+                    if term.relay_error.is_some() || term.alert_code.is_some() {
+                        fanout_carrier_failed(&mut streams, &term);
+                    } else {
+                        fanout_eof(&mut streams);
+                    }
+                } else {
+                    let term = build_termination(&kind, None, None);
+                    for waiter in verdict_waiters.drain(..) {
+                        let _ = waiter.send(Err(term));
+                    }
+                    fanout_eof(&mut streams);
+                }
                 break;
             }
-            CoordinatorStep::Error(error) => Some(error),
+            CoordinatorStep::Error(error, alert_code) => Some((error, alert_code)),
         };
-        if let Some(error) = failure {
+        if let Some((error, alert_code)) = failure {
             // A carrier failing before the journal answered may have the
             // journal's verdict waiting unread; let it settle the attempt.
-            let error = read_verdict_before_teardown(&mut read, &mut buf, &kind, &carrier_guard)
-                .await
-                .unwrap_or(error);
-            if matches!(error, TransportError::TlsCertificateUnknown) {
-                fanout_certificate_unknown(&mut streams);
+            let (error, alert_code) =
+                read_verdict_before_teardown(&mut read, &mut buf, &kind, &carrier_guard)
+                    .await
+                    .unwrap_or((error, alert_code));
+            let term = build_termination(&kind, Some(&error), alert_code);
+            mark_carrier_dead(&carrier_guard.status, &carrier_guard.status_identity);
+            record_termination_hooks(&hooks, &term);
+            for waiter in verdict_waiters.drain(..) {
+                let _ = waiter.send(Err(term));
+            }
+            if matches!(error, TransportError::TlsCertificateUnknown)
+                || term.alert_code.is_some()
+                || term.relay_error.is_some()
+            {
+                fanout_carrier_failed(&mut streams, &term);
             } else {
                 fanout_eof(&mut streams);
             }
@@ -1123,8 +2262,77 @@ async fn coordinator_task(
 
 enum CoordinatorStep {
     Continue,
-    Stop,
-    Error(TransportError),
+    StopWith(Option<CarrierTermination>),
+    Error(TransportError, Option<u8>),
+}
+
+fn record_termination_hooks(hooks: &CoordinatorRuntimeHooks, term: &CarrierTermination) {
+    let emit_terminated = {
+        let mut last = hooks
+            .last_termination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *hooks
+            .handle_termination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*term);
+        if hooks.is_primary.load(Ordering::SeqCst) {
+            *last = Some(*term);
+            true
+        } else {
+            false
+        }
+    };
+    if emit_terminated && let Some(sink) = &hooks.event_sink {
+        sink(CarrierObserverEvent::CarrierTerminated(*term));
+    }
+}
+
+fn build_termination(
+    kind: &CarrierKind,
+    error: Option<&TransportError>,
+    alert_code: Option<u8>,
+) -> CarrierTermination {
+    let relay_error = relay_termination_error(kind);
+    let relay_ws_close = match kind {
+        CarrierKind::Lan => None,
+        CarrierKind::Relay { termination } => termination.close_code(),
+    };
+    if relay_error.is_some() {
+        return CarrierTermination {
+            failure: HandshakeFailure::Unreachable,
+            alert_code: None,
+            relay_error,
+            relay_ws_close,
+            relay_upgrade_status: None,
+            timed_out: false,
+        };
+    }
+    let failure = error.map_or(HandshakeFailure::Unreachable, HandshakeFailure::classify);
+    CarrierTermination {
+        failure,
+        alert_code,
+        relay_error: None,
+        relay_ws_close,
+        relay_upgrade_status: None,
+        timed_out: false,
+    }
+}
+
+fn termination_from_dial_error(error: &TransportError) -> CarrierTermination {
+    let (relay_error, timed_out) = match error {
+        TransportError::Relay(r) => (Some(*r), matches!(r, RelayError::Stalled)),
+        TransportError::Io(io_err) => (None, io_err.kind() == io::ErrorKind::TimedOut),
+        _ => (None, false),
+    };
+    CarrierTermination {
+        failure: HandshakeFailure::classify(error),
+        alert_code: None,
+        relay_error,
+        relay_ws_close: None,
+        relay_upgrade_status: None,
+        timed_out,
+    }
 }
 
 fn mark_carrier_dead(status: &SharedStatus, status_identity: &Arc<()>) {
@@ -1158,14 +2366,14 @@ fn classify_carrier_tls_alert(
     kind: &CarrierKind,
     guard: &CarrierLiveGuard,
     side: CarrierSide,
-) -> Option<TransportError> {
+) -> Option<(TransportError, Option<u8>)> {
     // The journal's verdict comes before its first byte; an alert after that is
     // not a verdict on this device.
     if !guard.acceptance.is_pending() {
         return None;
     }
     let refusal = classify_tls_refusal(error);
-    let Some(error) = refusal.filter(|_| relay_termination_error(kind).is_none()) else {
+    let Some(refusal) = refusal.filter(|_| relay_termination_error(kind).is_none()) else {
         // A failed write does not settle the attempt: the journal's verdict may
         // still be waiting to be read. The reader decides.
         if side == CarrierSide::Reader {
@@ -1173,11 +2381,12 @@ fn classify_carrier_tls_alert(
         }
         return None;
     };
-    if matches!(error, TransportError::TlsAccessDenied) {
+    let alert_code = tls_alert_code(error);
+    if matches!(refusal, TransportError::TlsAccessDenied) {
         latch_tls_access_denied(&guard.status);
     }
-    guard.failed_before_acceptance(HandshakeFailure::classify(&error));
-    Some(error)
+    guard.failed_before_acceptance(HandshakeFailure::classify(&refusal));
+    Some((refusal, alert_code))
 }
 
 /// How long a carrier whose writer failed waits for the journal's verdict.
@@ -1191,7 +2400,7 @@ async fn read_verdict_before_teardown(
     buf: &mut [u8],
     kind: &CarrierKind,
     guard: &CarrierLiveGuard,
-) -> Option<TransportError> {
+) -> Option<(TransportError, Option<u8>)> {
     if !guard.acceptance.is_pending() {
         return None;
     }
@@ -1213,6 +2422,11 @@ async fn read_verdict_before_teardown(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "inbound frame handling threads demux, streams, writer, probes, and telemetry hooks together"
+)]
 fn handle_read(
     demux: &mut CarrierDemux,
     streams: &mut HashMap<u32, StreamState>,
@@ -1221,8 +2435,9 @@ fn handle_read(
     data: &[u8],
     outstanding: &mut Option<OutstandingProbe>,
     missed: &mut u32,
+    hooks: &CoordinatorRuntimeHooks,
 ) -> Result<(), TransportError> {
-    let out = match demux.feed(data) {
+    let with_meta = match demux.feed_with_meta(data) {
         Ok(out) => out,
         Err(MuxError::Protocol(violation)) => {
             log_frame_violation(violation);
@@ -1230,6 +2445,19 @@ fn handle_read(
         }
         Err(error) => return Err(TransportError::Mux(error)),
     };
+    let mut head_reasons: HashMap<u32, VecDeque<String>> = HashMap::new();
+    for (sid, reason) in with_meta.head_reasons {
+        head_reasons.entry(sid).or_default().push_back(reason);
+    }
+    let mut trailers_map: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+    for (sid, trailers) in with_meta.trailers {
+        trailers_map.entry(sid).or_default().extend(trailers);
+    }
+    let mut peer_resets: HashMap<u32, PeerResetReason> = HashMap::new();
+    for (sid, reason) in with_meta.peer_resets {
+        peer_resets.insert(sid, reason);
+    }
+    let out = with_meta.output;
     for violation in out.violations {
         log_frame_violation(violation);
     }
@@ -1266,12 +2494,10 @@ fn handle_read(
                     .map_err(|error| TransportError::Mux(MuxError::Frame(error)))?;
                 send_writer(writer, reset, Vec::new())?;
                 demux.remove_stream(stream_id);
-                deliver_stream_item(
+                deliver_stream_event(
                     stream_id,
-                    StreamEvent {
-                        item: StreamItem::End(StreamEnd::Reset(ResetReason::FlowControlError)),
-                        wire_cost: 0,
-                    },
+                    DeliveryEvent::PeerReset(PeerResetReason::FlowControlError),
+                    true,
                     demux,
                     streams,
                     writer,
@@ -1281,7 +2507,111 @@ fn handle_read(
         }
     }
     for (stream_id, event) in out.stream_events {
-        deliver_stream_item(stream_id, event, demux, streams, writer)?;
+        match event.item {
+            StreamItem::Head(head) => {
+                let reason = head_reasons
+                    .get_mut(&stream_id)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_default();
+                // Interim 1xx heads (100..=199) are not early final responses and
+                // must never abort an in-progress request body upload.
+                let is_early_final = head.status >= 200
+                    && streams
+                        .get(&stream_id)
+                        .is_some_and(|state| !state.upload.is_done());
+                if is_early_final {
+                    trailers_map.remove(&stream_id);
+                    if let Some(state) = streams.get(&stream_id) {
+                        let _ = state
+                            .delivery
+                            .try_send(DeliveryEvent::EarlyFinal { head, reason });
+                    }
+                    reset_active_stream(stream_id, demux, streams, writer)?;
+                } else {
+                    deliver_stream_event(
+                        stream_id,
+                        DeliveryEvent::HeadWithReason { head, reason },
+                        false,
+                        demux,
+                        streams,
+                        writer,
+                    )?;
+                }
+            }
+            StreamItem::End(StreamEnd::Close) => {
+                if let Some(trailers) = trailers_map.remove(&stream_id)
+                    && !trailers.is_empty()
+                {
+                    deliver_stream_event(
+                        stream_id,
+                        DeliveryEvent::Trailers(trailers),
+                        false,
+                        demux,
+                        streams,
+                        writer,
+                    )?;
+                }
+                deliver_stream_event(
+                    stream_id,
+                    DeliveryEvent::Stream(event),
+                    true,
+                    demux,
+                    streams,
+                    writer,
+                )?;
+            }
+            StreamItem::End(StreamEnd::Reset(legacy)) => {
+                trailers_map.remove(&stream_id);
+                let reason = peer_resets.remove(&stream_id).unwrap_or(match legacy {
+                    ResetReason::ProtocolError => PeerResetReason::ProtocolError,
+                    ResetReason::FlowControlError => PeerResetReason::FlowControlError,
+                    ResetReason::Unspecified => PeerResetReason::Unspecified(0xff),
+                });
+                hooks.stats.stream_resets.fetch_add(1, Ordering::Relaxed);
+                if reason == PeerResetReason::StreamLimitExceeded {
+                    hooks
+                        .stats
+                        .stream_limit_refusals
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(sink) = &hooks.event_sink {
+                    sink(CarrierObserverEvent::PeerStreamReset { stream_id, reason });
+                }
+                deliver_stream_event(
+                    stream_id,
+                    DeliveryEvent::PeerReset(reason),
+                    true,
+                    demux,
+                    streams,
+                    writer,
+                )?;
+            }
+            _ => {
+                let ended = matches!(event.item, StreamItem::End(_));
+                deliver_stream_event(
+                    stream_id,
+                    DeliveryEvent::Stream(event),
+                    ended,
+                    demux,
+                    streams,
+                    writer,
+                )?;
+            }
+        }
+    }
+    // Deliver any chunked HTTP trailers decoded on a `FLAG_DATA` frame whose
+    // `FLAG_CLOSE` arrives in a later frame.
+    for (stream_id, trailers) in trailers_map {
+        if !trailers.is_empty() {
+            deliver_stream_event(
+                stream_id,
+                DeliveryEvent::Trailers(trailers),
+                false,
+                demux,
+                streams,
+                writer,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1298,6 +2628,10 @@ fn consume_stream(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream setup wires dialer, demux, tables, command/cancel channels, and activity tracking together"
+)]
 fn open_stream_on_carrier(
     input: OpenStreamInput,
     dialer: &mut FrameDialer,
@@ -1306,17 +2640,30 @@ fn open_stream_on_carrier(
     ready: &mut VecDeque<u32>,
     commands: mpsc::Sender<CarrierCommand>,
     cancel: mpsc::UnboundedSender<u32>,
+    activity: Arc<ActivityTracker>,
+    handle_termination: Arc<std::sync::Mutex<Option<CarrierTermination>>>,
 ) -> StreamRx {
     let stream_id = dialer.allocate();
-    let request_head = http::build_request_head(
-        &input.method,
-        &input.target,
-        &input.headers,
-        input.declared_body_len,
-    );
+    let request_head = if input.omit_default_accept {
+        http::build_request_head_raw_u64(
+            &input.method,
+            &input.target,
+            http::DEFAULT_HTTP_HOST,
+            &input.headers,
+            input.declared_body_len,
+        )
+    } else {
+        http::build_request_head_u64(
+            &input.method,
+            &input.target,
+            &input.headers,
+            input.declared_body_len,
+        )
+    };
     let (delivery, rx) = mpsc::channel(STREAM_QUEUE);
+    activity.note_stream_opened();
     let state = StreamState {
-        upload: WindowedUpload::new(stream_id, &request_head, input.declared_body_len),
+        upload: WindowedUpload::new_u64(stream_id, &request_head, input.declared_body_len),
         declared_body_len: input.declared_body_len,
         received_body_len: 0,
         body: input.body,
@@ -1325,6 +2672,7 @@ fn open_stream_on_carrier(
         delivery,
         pending_delivery: VecDeque::new(),
         ready_queued: true,
+        activity,
     };
     demux.open_stream(stream_id);
     streams.insert(stream_id, state);
@@ -1334,42 +2682,29 @@ fn open_stream_on_carrier(
         rx,
         commands,
         cancel,
+        handle_termination,
         terminal: false,
         early_final_status: None,
         certificate_unknown: false,
     }
 }
 
-fn deliver_stream_item(
+fn deliver_stream_event(
     stream_id: u32,
-    event: StreamEvent,
+    delivery: DeliveryEvent,
+    ended: bool,
     demux: &mut CarrierDemux,
     streams: &mut HashMap<u32, StreamState>,
     writer: &mut CoordinatorWriter,
 ) -> Result<(), TransportError> {
-    let early_head = match &event.item {
-        StreamItem::Head(head) => streams
-            .get(&stream_id)
-            .filter(|state| !state.upload.is_done())
-            .map(|_| head.clone()),
-        _ => None,
-    };
-    if let Some(head) = early_head {
-        if let Some(state) = streams.get(&stream_id) {
-            let _ = state.delivery.try_send(DeliveryEvent::EarlyFinal(head));
-        }
-        return reset_active_stream(stream_id, demux, streams, writer);
-    }
-
-    let ended = matches!(event.item, StreamItem::End(_));
     let Some(state) = streams.get_mut(&stream_id) else {
         return Ok(());
     };
     if !state.pending_delivery.is_empty() {
-        enqueue_pending_delivery(state, DeliveryEvent::Stream(event));
+        enqueue_pending_delivery(state, delivery);
         return Ok(());
     }
-    let sent = state.delivery.try_send(DeliveryEvent::Stream(event));
+    let sent = state.delivery.try_send(delivery);
 
     match sent {
         Ok(()) => {
@@ -1434,7 +2769,8 @@ fn flush_pending_deliveries(
                     DeliveryEvent::Stream(StreamEvent {
                         item: StreamItem::End(_),
                         ..
-                    })
+                    }) | DeliveryEvent::PeerReset(_)
+                        | DeliveryEvent::CarrierFailed(_)
                 );
                 match state.delivery.try_send(event) {
                     Ok(()) => {
@@ -1480,7 +2816,9 @@ fn receive_body(
                 state.upload.feed_body(&chunk.bytes).map_err(|error| {
                     TransportError::Io(io::Error::new(io::ErrorKind::InvalidInput, error))
                 })?;
-                state.received_body_len += chunk.bytes.len();
+                state.received_body_len = state
+                    .received_body_len
+                    .saturating_add(chunk.bytes.len() as u64);
                 state.staged_leases.push_back(chunk.lease);
             }
             Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1539,7 +2877,7 @@ fn pump_upload_once(
     writer: &mut CoordinatorWriter,
     state: &mut StreamState,
 ) -> Result<bool, TransportError> {
-    let emitted_before = state.upload.emitted_body_len();
+    let emitted_before = state.upload.emitted_body_len_u64();
     let Some(frame) = state
         .upload
         .poll_send()
@@ -1547,10 +2885,16 @@ fn pump_upload_once(
     else {
         return Ok(false);
     };
-    let body_bytes = state
+    let delta = state
         .upload
-        .emitted_body_len()
+        .emitted_body_len_u64()
         .saturating_sub(emitted_before);
+    let body_bytes = usize::try_from(delta).map_err(|_| {
+        TransportError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "single frame body delta exceeds address space",
+        ))
+    })?;
     let body_leases = take_body_leases(&mut state.staged_leases, body_bytes)?;
     send_writer(writer, frame, body_leases)?;
     Ok(true)
@@ -1617,9 +2961,14 @@ fn fanout_eof(streams: &mut HashMap<u32, StreamState>) {
     }
 }
 
-fn fanout_certificate_unknown(streams: &mut HashMap<u32, StreamState>) {
+fn fanout_carrier_failed(
+    streams: &mut HashMap<u32, StreamState>,
+    termination: &CarrierTermination,
+) {
     for (_, state) in streams.drain() {
-        let _ = state.delivery.try_send(DeliveryEvent::CertificateUnknown);
+        let _ = state
+            .delivery
+            .try_send(DeliveryEvent::CarrierFailed(*termination));
     }
 }
 
@@ -1628,7 +2977,7 @@ fn handle_keepalive(
     outstanding: &mut Option<OutstandingProbe>,
     missed: &mut u32,
     next_nonce: &mut u64,
-    keepalive: KeepaliveConfig,
+    keepalive: KeepalivePolicy,
 ) -> Result<(), ()> {
     let now = Instant::now();
     if let Some(probe) = outstanding.as_ref() {
@@ -1636,7 +2985,7 @@ fn handle_keepalive(
             return Ok(());
         }
         *missed = missed.saturating_add(1);
-        if *missed >= keepalive.max_missed {
+        if *missed >= keepalive.missed_limit {
             return Err(());
         }
     }
@@ -2330,14 +3679,31 @@ mod tests {
         }
     }
 
-    fn test_mux_carrier(opener: Arc<dyn CarrierOpener>, status: SharedStatus) -> MuxCarrier {
-        MuxCarrier {
-            opener,
-            slot: Mutex::new(None),
-            keepalive: KeepaliveConfig::default(),
-            status,
-            redial_hook: None,
+    fn test_hooks() -> CoordinatorRuntimeHooks {
+        CoordinatorRuntimeHooks {
+            activity: ActivityTracker::new(),
+            stats: Arc::new(CarrierStats::default()),
+            last_termination: Arc::new(std::sync::Mutex::new(None)),
+            handle_termination: Arc::new(std::sync::Mutex::new(None)),
+            event_sink: None,
+            is_primary: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    fn test_mux_carrier_full(
+        opener: Arc<dyn CarrierOpener>,
+        slot: Option<Arc<CarrierHandle>>,
+        status: SharedStatus,
+        redial_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> MuxCarrier {
+        let mut carrier = MuxCarrier::new(opener, status);
+        carrier.slot = Mutex::new(slot);
+        carrier.redial_hook = redial_hook;
+        carrier
+    }
+
+    fn test_mux_carrier(opener: Arc<dyn CarrierOpener>, status: SharedStatus) -> MuxCarrier {
+        test_mux_carrier_full(opener, None, status, None)
     }
 
     fn alert_error(description: rustls::AlertDescription) -> io::Error {
@@ -2411,7 +3777,14 @@ mod tests {
                 writer_events: writer_events_rx,
             },
             CarrierKind::Lan,
-            keepalive,
+            KeepalivePolicy {
+                interval: keepalive.interval,
+                deadline: keepalive.deadline,
+                missed_limit: keepalive.max_missed,
+                run_on_relay: true,
+            },
+            false,
+            test_hooks(),
             CarrierLiveGuard::new(alive.clone(), status, status_identity),
         ));
         (
@@ -2544,21 +3917,20 @@ mod tests {
         let dials = Arc::new(AtomicUsize::new(0));
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let hook_calls_for_hook = hook_calls.clone();
-        let carrier = MuxCarrier {
-            opener: Arc::new(InjectedTlsErrorOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(InjectedTlsErrorOpener {
                 dials: dials.clone(),
                 error: rustls::Error::AlertReceived(rustls::AlertDescription::CertificateUnknown),
                 fired: fired.clone(),
                 waker: waker.clone(),
                 kind: CarrierKind::Lan,
             }),
-            slot: Mutex::new(None),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: Some(Arc::new(move || {
+            None,
+            status.clone(),
+            Some(Arc::new(move || {
                 hook_calls_for_hook.fetch_add(1, Ordering::SeqCst);
             })),
-        };
+        );
 
         let opened = carrier
             .open_stream("GET", "/healthz", &[], 0)
@@ -2590,19 +3962,18 @@ mod tests {
         let fired = Arc::new(AtomicBool::new(false));
         let waker = Arc::new(std::sync::Mutex::new(None));
         let dials = Arc::new(AtomicUsize::new(0));
-        let carrier = MuxCarrier {
-            opener: Arc::new(InjectedTlsErrorOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(InjectedTlsErrorOpener {
                 dials,
                 error: rustls::Error::DecryptError,
                 fired: fired.clone(),
                 waker: waker.clone(),
                 kind: CarrierKind::Lan,
             }),
-            slot: Mutex::new(None),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: None,
-        };
+            None,
+            status.clone(),
+            None,
+        );
 
         let opened = carrier
             .open_stream("GET", "/healthz", &[], 0)
@@ -2621,17 +3992,16 @@ mod tests {
     async fn writer_certificate_unknown_reaches_inflight_stream_without_latch() {
         let status = crate::journal_bridge::new_status();
         let dials = Arc::new(AtomicUsize::new(0));
-        let carrier = MuxCarrier {
-            opener: Arc::new(AlertWriteOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(AlertWriteOpener {
                 dials,
                 description: rustls::AlertDescription::CertificateUnknown,
                 kind: CarrierKind::Lan,
             }),
-            slot: Mutex::new(None),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: None,
-        };
+            None,
+            status.clone(),
+            None,
+        );
 
         let opened = carrier
             .open_stream("GET", "/healthz", &[], 0)
@@ -2656,17 +4026,16 @@ mod tests {
         let termination = crate::relay::RelayTerminationHandle::new();
         termination.record_close_for_test(4401);
         let dials = Arc::new(AtomicUsize::new(0));
-        let carrier = MuxCarrier {
-            opener: Arc::new(AlertWriteOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(AlertWriteOpener {
                 dials,
                 description: rustls::AlertDescription::CertificateUnknown,
                 kind: CarrierKind::Relay { termination },
             }),
-            slot: Mutex::new(None),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: None,
-        };
+            None,
+            status.clone(),
+            None,
+        );
 
         let opened = carrier
             .open_stream("GET", "/healthz", &[], 0)
@@ -2692,18 +4061,20 @@ mod tests {
             body_ready,
             alive: Arc::new(AtomicBool::new(true)),
             status_identity,
+            route: SelectedPath::Direct,
+            is_primary: Arc::new(AtomicBool::new(true)),
+            termination: Arc::new(std::sync::Mutex::new(None)),
             tasks: Mutex::new(None),
         });
         let dials = Arc::new(AtomicUsize::new(0));
-        let carrier = MuxCarrier {
-            opener: Arc::new(CountingFailOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(CountingFailOpener {
                 dials: dials.clone(),
             }),
-            slot: Mutex::new(Some(handle)),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: None,
-        };
+            Some(handle),
+            status.clone(),
+            None,
+        );
         latch_tls_access_denied(&status);
 
         assert!(matches!(
@@ -2727,24 +4098,26 @@ mod tests {
             body_ready,
             alive: Arc::new(AtomicBool::new(false)),
             status_identity,
+            route: SelectedPath::Direct,
+            is_primary: Arc::new(AtomicBool::new(true)),
+            termination: Arc::new(std::sync::Mutex::new(None)),
             tasks: Mutex::new(None),
         });
         let dials = Arc::new(AtomicUsize::new(0));
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let hook_status = status.clone();
         let hook_calls_for_hook = hook_calls.clone();
-        let carrier = MuxCarrier {
-            opener: Arc::new(CountingFailOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(CountingFailOpener {
                 dials: dials.clone(),
             }),
-            slot: Mutex::new(Some(handle)),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: Some(Arc::new(move || {
+            Some(handle),
+            status.clone(),
+            Some(Arc::new(move || {
                 hook_calls_for_hook.fetch_add(1, Ordering::SeqCst);
                 latch_tls_access_denied(&hook_status);
             })),
-        };
+        );
 
         assert!(matches!(
             carrier.get_or_dial().await,
@@ -2768,18 +4141,17 @@ mod tests {
         let dials = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicBool::new(false));
         let peer = Arc::new(std::sync::Mutex::new(None));
-        let carrier = MuxCarrier {
-            opener: Arc::new(LatchingDuplexOpener {
+        let carrier = test_mux_carrier_full(
+            Arc::new(LatchingDuplexOpener {
                 status: status.clone(),
                 dials: dials.clone(),
                 dropped: dropped.clone(),
                 peer: peer.clone(),
             }),
-            slot: Mutex::new(None),
-            keepalive: KeepaliveConfig::default(),
-            status: status.clone(),
-            redial_hook: None,
-        };
+            None,
+            status.clone(),
+            None,
+        );
 
         assert!(matches!(
             carrier.get_or_dial().await,
@@ -2838,7 +4210,8 @@ mod tests {
                         method: "POST".to_string(),
                         target: target.to_string(),
                         headers: Vec::new(),
-                        declared_body_len,
+                        declared_body_len: declared_body_len as u64,
+                        omit_default_accept: false,
                         body: body_rx,
                         budget: budget.clone(),
                     },
@@ -3343,6 +4716,7 @@ mod tests {
             target: "/retry".to_string(),
             headers: Vec::new(),
             declared_body_len: 17,
+            omit_default_accept: false,
             body: body_rx,
             budget,
         };
@@ -3371,6 +4745,7 @@ mod tests {
                         target: "/claimed".to_string(),
                         headers: Vec::new(),
                         declared_body_len: 0,
+                        omit_default_accept: false,
                         body: body_rx,
                         budget,
                     },
@@ -3675,6 +5050,7 @@ mod tests {
                 delivery,
                 pending_delivery: VecDeque::new(),
                 ready_queued: false,
+                activity: ActivityTracker::new(),
             },
         );
         let mut demux = CarrierDemux::new();
@@ -3689,6 +5065,7 @@ mod tests {
             rx: delivery_rx,
             commands,
             cancel,
+            handle_termination: Arc::new(std::sync::Mutex::new(None)),
             terminal: false,
             early_final_status: None,
             certificate_unknown: false,
@@ -4238,12 +5615,14 @@ mod tests {
         let (cancel, _cancels) = mpsc::unbounded_channel();
         let (_body_a, body_rx_a) = mpsc::channel(BODY_QUEUE);
         let (_body_b, body_rx_b) = mpsc::channel(BODY_QUEUE);
+        let hooks = test_hooks();
         let mut rx_a = open_stream_on_carrier(
             OpenStreamInput {
                 method: "GET".to_string(),
                 target: "/a".to_string(),
                 headers: Vec::new(),
                 declared_body_len: 0,
+                omit_default_accept: false,
                 body: body_rx_a,
                 budget: BodyBudget::new(),
             },
@@ -4253,6 +5632,8 @@ mod tests {
             &mut ready,
             commands.clone(),
             cancel.clone(),
+            hooks.activity.clone(),
+            hooks.handle_termination.clone(),
         );
         let mut rx_b = open_stream_on_carrier(
             OpenStreamInput {
@@ -4260,6 +5641,7 @@ mod tests {
                 target: "/b".to_string(),
                 headers: Vec::new(),
                 declared_body_len: 0,
+                omit_default_accept: false,
                 body: body_rx_b,
                 budget: BodyBudget::new(),
             },
@@ -4269,6 +5651,8 @@ mod tests {
             &mut ready,
             commands,
             cancel,
+            hooks.activity.clone(),
+            hooks.handle_termination.clone(),
         );
         pump_ready(&mut writer, &mut streams, &mut ready).unwrap();
         while writer_rx.try_recv().is_ok() {
@@ -4295,6 +5679,7 @@ mod tests {
             &burst,
             &mut outstanding,
             &mut missed,
+            &hooks,
         )
         .unwrap();
 
@@ -4314,6 +5699,7 @@ mod tests {
             &response,
             &mut outstanding,
             &mut missed,
+            &hooks,
         )
         .unwrap();
         assert_stream_completes(&mut rx_b, b"ok").await;
@@ -4413,5 +5799,368 @@ mod tests {
         })
         .await
         .expect("carrier should mark dead");
+    }
+
+    #[tokio::test]
+    async fn probe_verdict_after_acceptance_failed_never_returns_ok() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let stream: Box<dyn CarrierIo> = Box::new(client);
+        let (read, _write) = split(stream);
+        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
+        let (writer_tx, _writer_rx) = mpsc::channel(WRITER_QUEUE);
+        let (writer_events_tx, writer_events_rx) = mpsc::unbounded_channel();
+        let (_body_ready_tx, body_ready_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let status = crate::journal_bridge::new_status();
+        let status_identity = Arc::new(());
+        publish_test_carrier(&status, &status_identity);
+
+        // Simulate writer_task having transitioned acceptance to FAILED before
+        // coordinator_task processes WriterEvent::Stopped.
+        let acceptance = Arc::new(CarrierAcceptance::default());
+        assert!(acceptance.resolve(CarrierAcceptance::FAILED));
+
+        let coord = tokio::spawn(coordinator_task(
+            read,
+            CoordinatorChannels {
+                commands: commands_rx,
+                command_sender: commands_tx.clone(),
+                body_ready: body_ready_rx,
+                cancels: cancel_rx,
+                cancel_sender: cancel_tx,
+                writer_tx,
+                writer_events: writer_events_rx,
+            },
+            CarrierKind::Lan,
+            KeepalivePolicy {
+                interval: Duration::from_secs(30),
+                deadline: Duration::from_secs(30),
+                missed_limit: 3,
+                run_on_relay: true,
+            },
+            true,
+            test_hooks(),
+            CarrierLiveGuard::new(alive, status, status_identity).with_acceptance(acceptance, 1),
+        ));
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        commands_tx
+            .send(CarrierCommand::ProbeVerdict { reply: reply_tx })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            matches!(
+                reply_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "ProbeVerdict must never reply Ok(()) once acceptance is FAILED"
+        );
+
+        writer_events_tx
+            .send(WriterEvent::Stopped(Some((
+                TransportError::TlsCertificateUnknown,
+                Some(46),
+            ))))
+            .unwrap();
+        let verdict = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+            .await
+            .expect("ProbeVerdict waiter must resolve on teardown")
+            .expect("coordinator must deliver termination error");
+        let term = verdict.expect_err("failed carrier must return Err(term)");
+        assert_eq!(term.failure, HandshakeFailure::TlsCertificateUnknown);
+        assert_eq!(term.alert_code, Some(46));
+        drop(server);
+        let _ = tokio::time::timeout(Duration::from_secs(2), coord).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_tracker_pending_limit_honors_stream_opened_at_t0() {
+        let tracker = ActivityTracker::new();
+        let quiet = Duration::from_secs(5);
+        let pending_limit = Duration::from_secs(30);
+
+        // Open a stream immediately at t = 0 (elapsed == 0 ms under paused clock).
+        tracker.note_stream_opened();
+        assert!(tracker.is_transferring(quiet, pending_limit));
+
+        // Advance past quiet but still well within pending_limit: must stay transferring.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+            tracker.is_transferring(quiet, pending_limit),
+            "stream opened at t = 0 must remain transferring while within pending_limit"
+        );
+
+        // Advance past pending_limit with no further activity: must become false.
+        tokio::time::advance(Duration::from_secs(25)).await;
+        assert!(
+            !tracker.is_transferring(quiet, pending_limit),
+            "silent stream past pending_limit must no longer report transferring"
+        );
+
+        // Closing the stream clears pending state cleanly.
+        tracker.note_stream_closed();
+        assert!(!tracker.is_transferring(quiet, pending_limit));
+    }
+
+    struct DeterministicTwoShotOpener {
+        dials: Arc<AtomicUsize>,
+        first_io: std::sync::Mutex<Option<DuplexStream>>,
+    }
+
+    impl CarrierOpener for DeterministicTwoShotOpener {
+        fn dial_carrier(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<DialedCarrier, TransportError>> + Send + '_,
+            >,
+        > {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let first = self
+                .first_io
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Box::pin(async move {
+                let stream = first.unwrap_or_else(|| tokio::io::duplex(4096).0);
+                Ok(DialedCarrier::from_test_parts(
+                    Box::new(stream),
+                    CarrierKind::Lan,
+                ))
+            })
+        }
+
+        fn proxy_headers(
+            &self,
+            upstream_headers: &[(String, String)],
+        ) -> Result<Vec<(String, String)>, TransportError> {
+            Ok(upstream_headers.to_vec())
+        }
+    }
+
+    async fn read_one_ping(server: &mut DuplexStream) -> Frame {
+        let mut dec = FrameDecoder::new();
+        let mut buf = [0u8; 4096];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = server.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                dec.feed(&buf[..n]);
+                if let Some(frame) = dec.drain().unwrap().into_iter().next() {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("carrier must send verdict PING")
+    }
+
+    #[tokio::test]
+    async fn clear_handle_during_verdict_poisons_no_redial_carrier_immediately() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let carrier = Arc::new(MuxCarrier::with_options(
+            Arc::new(DeterministicTwoShotOpener {
+                dials: Arc::clone(&dials),
+                first_io: std::sync::Mutex::new(Some(client_io)),
+            }),
+            MuxCarrierOptions {
+                no_redial_on_drop: true,
+                ..MuxCarrierOptions::default()
+            },
+            crate::journal_bridge::new_status(),
+        ));
+
+        let connect_task = tokio::spawn({
+            let carrier = Arc::clone(&carrier);
+            async move {
+                carrier
+                    .connect_and_verify(Duration::from_secs(2), Duration::from_secs(2))
+                    .await
+            }
+        });
+        let ping = read_one_ping(&mut server_io).await;
+        assert_eq!(ping.flags, spl_core::frame::FLAG_PING);
+
+        // Clear the live handle BEFORE server_io drops: clear_handle alone must
+        // poison the no_redial_on_drop carrier and block redial on open_stream.
+        let handle = carrier.slot.lock().await.clone().unwrap();
+        carrier.clear_handle(&handle).await;
+        assert!(carrier.is_poisoned());
+        let open_err = carrier
+            .open_stream_u64("GET", "/after-clear", &[], 0, true)
+            .await
+            .err()
+            .expect("cleared no_redial_on_drop carrier must fail closed");
+        assert!(matches!(
+            open_err,
+            TransportError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        drop(server_io);
+        let _ = connect_task.await.unwrap().unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn connect_verdict_error_after_clear_handle_poisons_when_redial_enabled() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let carrier = Arc::new(MuxCarrier::with_options(
+            Arc::new(DeterministicTwoShotOpener {
+                dials: Arc::clone(&dials),
+                first_io: std::sync::Mutex::new(Some(client_io)),
+            }),
+            MuxCarrierOptions {
+                no_redial_on_drop: false,
+                ..MuxCarrierOptions::default()
+            },
+            crate::journal_bridge::new_status(),
+        ));
+
+        let connect_task = tokio::spawn({
+            let carrier = Arc::clone(&carrier);
+            async move {
+                carrier
+                    .connect_and_verify(Duration::from_secs(2), Duration::from_secs(2))
+                    .await
+            }
+        });
+        let ping = read_one_ping(&mut server_io).await;
+        assert_eq!(ping.flags, spl_core::frame::FLAG_PING);
+
+        // With no_redial_on_drop=false, clear_handle clears slot without poisoning;
+        // when server_io then drops, connect_and_verify's else branch must set poisoned=true.
+        let handle = carrier.slot.lock().await.clone().unwrap();
+        carrier.clear_handle(&handle).await;
+        assert!(!carrier.is_poisoned());
+
+        drop(server_io);
+        let err = connect_task.await.unwrap().unwrap_err();
+        assert!(!err.verdict_probed);
+        assert!(carrier.is_poisoned());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgrade_applies_keepalive_updated_during_verdict_probe() {
+        let status = crate::journal_bridge::new_status();
+        let carrier = Arc::new(MuxCarrier::with_options(
+            Arc::new(DeterministicTwoShotOpener {
+                dials: Arc::new(AtomicUsize::new(0)),
+                first_io: std::sync::Mutex::new(None),
+            }),
+            MuxCarrierOptions {
+                keepalive: KeepalivePolicy {
+                    interval: Duration::from_secs(45),
+                    deadline: Duration::from_secs(45),
+                    missed_limit: 1,
+                    run_on_relay: true,
+                },
+                ..MuxCarrierOptions::default()
+            },
+            Arc::clone(&status),
+        ));
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let upgrade_task = tokio::spawn({
+            let carrier = Arc::clone(&carrier);
+            async move {
+                carrier
+                    .upgrade_with_dialed_carrier(
+                        DialedCarrier::from_test_parts(Box::new(client_io), CarrierKind::Lan),
+                        Duration::from_secs(5),
+                    )
+                    .await
+            }
+        });
+        let ping = read_one_ping(&mut server_io).await;
+        assert_eq!(ping.flags, spl_core::frame::FLAG_PING);
+
+        // Shrink keepalive cadence while candidate verdict probe is in flight.
+        carrier
+            .set_keepalive(KeepalivePolicy {
+                interval: Duration::from_millis(100),
+                deadline: Duration::from_millis(100),
+                missed_limit: 1,
+                run_on_relay: true,
+            })
+            .await;
+
+        // Answer verdict PING so candidate promotes to primary.
+        let pong = Frame::control_pong(&ping).unwrap().encode().unwrap();
+        server_io.write_all(&pong).await.unwrap();
+        server_io.flush().await.unwrap();
+        assert_eq!(upgrade_task.await.unwrap(), UpgradeVerdict::Upgraded);
+        assert!(lock_status(&status).snapshot.carrier_live);
+
+        // Withhold subsequent PONGs; advancing well below original 300s cadence must
+        // tear down the promoted carrier under the updated 100ms cadence.
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_millis(110)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !lock_status(&status).snapshot.carrier_live,
+            "promoted carrier must apply keepalive policy updated during verdict probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_delivery_queue_preserves_typed_carrier_failed_in_recv_rich() {
+        let (delivery_tx, delivery_rx) = mpsc::channel(STREAM_QUEUE);
+        let (commands, _commands_rx) = mpsc::channel(COMMAND_QUEUE);
+        let (cancel, _cancels) = mpsc::unbounded_channel();
+        let handle_termination = Arc::new(std::sync::Mutex::new(None));
+
+        // Fill all STREAM_QUEUE slots with buffered Body chunks before carrier fails.
+        for i in 0..STREAM_QUEUE {
+            delivery_tx
+                .try_send(DeliveryEvent::Stream(StreamEvent {
+                    item: StreamItem::Body(vec![u8::try_from(i).unwrap()]),
+                    wire_cost: 1,
+                }))
+                .unwrap();
+        }
+        let term = CarrierTermination {
+            failure: HandshakeFailure::Unreachable,
+            relay_error: Some(RelayError::Unauthorized),
+            relay_ws_close: Some(4401),
+            ..CarrierTermination::default()
+        };
+        *handle_termination.lock().unwrap() = Some(term);
+        // Simulate fanout_carrier_failed dropping CarrierFailed on full queue, then coordinator exit.
+        assert!(
+            delivery_tx
+                .try_send(DeliveryEvent::CarrierFailed(term))
+                .is_err()
+        );
+        drop(delivery_tx);
+
+        let mut rx = StreamRx {
+            stream_id: 1,
+            rx: delivery_rx,
+            commands,
+            cancel,
+            handle_termination,
+            terminal: false,
+            early_final_status: None,
+            certificate_unknown: false,
+        };
+        for i in 0..STREAM_QUEUE {
+            match rx.recv_rich().await {
+                Some(RichStreamItem::Body(b)) => assert_eq!(b, vec![u8::try_from(i).unwrap()]),
+                other => panic!("expected buffered body {i}, got {other:?}"),
+            }
+        }
+        match rx.recv_rich().await {
+            Some(RichStreamItem::CarrierFailed(got)) => {
+                assert_eq!(got.relay_error, Some(RelayError::Unauthorized));
+                assert_eq!(got.relay_ws_close, Some(4401));
+            }
+            other => panic!("expected fallback CarrierFailed after full queue, got {other:?}"),
+        }
+        assert!(rx.recv_rich().await.is_none());
     }
 }

@@ -5,9 +5,10 @@
 //!
 //! The refresh-once/redial-once policy lives in the client relay dial path.
 
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::socket_util::DialOptions;
 use crate::{TransportError, relay_http};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +29,12 @@ pub enum RefreshOutcome {
     TransientError,
 }
 
+#[derive(Serialize)]
+struct RefreshRequest<'a> {
+    protocol_version: u8,
+    device_token: &'a str,
+}
+
 #[derive(Deserialize)]
 struct RefreshResponse {
     device_token: String,
@@ -42,29 +49,76 @@ pub async fn refresh_device_token(relay_origin: &str, current_token: &str) -> Re
         clippy::large_futures,
         reason = "the copied transport future keeps its established stack layout; this site goes red if a later refactor shrinks it"
     )]
-    let refresh = refresh_device_token_inner(relay_origin, current_token).await;
+    let refresh =
+        refresh_device_token_inner(relay_origin, current_token, false, &DialOptions::default())
+            .await;
     match refresh {
         Ok(outcome) => outcome,
         Err(_) => RefreshOutcome::TransientError,
     }
 }
 
-async fn refresh_device_token_inner(
+/// Attempt one relay device-token refresh with explicit strict-HTTPS pre-dial
+/// validation and dial options.
+///
+/// # Errors
+///
+/// Returns [`TransportError::PairLink`] when `strict_https` rejects
+/// `relay_origin` before dialing; transport and parse failures after origin
+/// validation map to [`RefreshOutcome::TransientError`].
+pub async fn refresh_device_token_with_options(
     relay_origin: &str,
     current_token: &str,
+    strict_https: bool,
+    options: &DialOptions,
 ) -> Result<RefreshOutcome, TransportError> {
-    let (instance, current_is_v2) =
-        spl_core::relay_access::renewal_identity(current_token, crate::relay_pairing::unix_now())
-            .ok_or_else(|| TransportError::Pairing("relay refresh input malformed".into()))?;
-    let body =
-        serde_json::to_vec(&json!({ "protocol_version": 2, "device_token": current_token }))?;
+    let effective_origin = if strict_https {
+        spl_core::pairlink::canonicalize_strict_https_origin(relay_origin)
+            .map_err(|e| TransportError::PairLink(format!("relay origin: {e}")))?
+    } else {
+        relay_origin.to_string()
+    };
     #[expect(
         clippy::large_futures,
         reason = "the copied transport future keeps its established stack layout; this site goes red if a later refactor shrinks it"
     )]
-    let response = relay_http::relay_https_post_json(relay_origin, "/token/refresh", &body).await?;
+    let refresh =
+        refresh_device_token_inner(&effective_origin, current_token, strict_https, options).await;
+    match refresh {
+        Ok(outcome) => Ok(outcome),
+        Err(_) => Ok(RefreshOutcome::TransientError),
+    }
+}
+
+async fn refresh_device_token_inner(
+    relay_origin: &str,
+    current_token: &str,
+    strict_https: bool,
+    options: &DialOptions,
+) -> Result<RefreshOutcome, TransportError> {
+    let (instance, current_is_v2) =
+        spl_core::relay_access::renewal_identity(current_token, crate::relay_pairing::unix_now())
+            .ok_or_else(|| TransportError::Pairing("relay refresh input malformed".into()))?;
+    let body = Zeroizing::new(serde_json::to_vec(&RefreshRequest {
+        protocol_version: 2,
+        device_token: current_token,
+    })?);
+    #[expect(
+        clippy::large_futures,
+        reason = "the copied transport future keeps its established stack layout; this site goes red if a later refactor shrinks it"
+    )]
+    let mut response = relay_http::relay_https_post_json_with_options(
+        relay_origin,
+        "/token/refresh",
+        &body,
+        strict_https,
+        options,
+    )
+    .await?;
     if response.is_success() {
-        let parsed: RefreshResponse = serde_json::from_slice(&response.body)
+        let parsed_res = serde_json::from_slice::<RefreshResponse>(&response.body);
+        response.body.zeroize();
+        let mut parsed = parsed_res
             .map_err(|_| TransportError::Pairing("relay refresh response malformed".into()))?;
         let claims = match parsed.protocol_version {
             Some(2) => parsed.expires_at.as_deref().and_then(|expiry| {
@@ -82,19 +136,26 @@ async fn refresh_device_token_inner(
                 crate::relay_pairing::unix_now(),
             ),
             _ => None,
-        }
-        .ok_or_else(|| TransportError::Pairing("relay refresh response malformed".into()))?;
+        };
+        let Some(claims) = claims else {
+            parsed.device_token.zeroize();
+            return Err(TransportError::Pairing(
+                "relay refresh response malformed".into(),
+            ));
+        };
         return Ok(RefreshOutcome::Refreshed {
             device_token: parsed.device_token,
             expires_at: claims.exp,
         });
     }
 
-    match response.status {
-        401 if expired_reason(&response.body) => Ok(RefreshOutcome::ReconnectNeeded),
-        403 | 404 => Ok(RefreshOutcome::ReconnectNeeded),
-        _ => Ok(RefreshOutcome::TransientError),
-    }
+    let outcome = match response.status {
+        401 if expired_reason(&response.body) => RefreshOutcome::ReconnectNeeded,
+        403 | 404 => RefreshOutcome::ReconnectNeeded,
+        _ => RefreshOutcome::TransientError,
+    };
+    response.body.zeroize();
+    Ok(outcome)
 }
 
 fn expired_reason(body: &[u8]) -> bool {

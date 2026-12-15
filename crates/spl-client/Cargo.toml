@@ -1,0 +1,31 @@
+[package]
+name = "spl-client"
+description = "Safe cross-platform SPL/1 client integration facade and canonical C99 ABI boundary over spl-core and spl-transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spl-core = { workspace = true }
+spl-transport = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["x509-parser"] }
+rustls = { workspace = true }
+spl-home = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "test-util"] }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }

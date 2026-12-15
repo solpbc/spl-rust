@@ -4,14 +4,17 @@
 //! Plain HTTP/HTTPS JSON POSTs to the relay control plane.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use spl_core::http::{self, HttpResponse};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::socket_util::{self, DialOptions};
 use crate::{TransportError, relay};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +42,8 @@ struct RelayOrigin {
     authority: String,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn relay_https_post_json(
     relay_origin: &str,
     path_and_query: &str,
@@ -48,12 +53,68 @@ pub(crate) async fn relay_https_post_json(
         clippy::large_futures,
         reason = "the deadline owns and cancels the entire control operation"
     )]
+    relay_https_post_json_with_options(
+        relay_origin,
+        path_and_query,
+        body,
+        false,
+        &DialOptions::default(),
+    )
+    .await
+}
+
+pub(crate) async fn relay_https_post_json_with_options(
+    relay_origin: &str,
+    path_and_query: &str,
+    body: &[u8],
+    strict_https: bool,
+    options: &DialOptions,
+) -> Result<HttpResponse, TransportError> {
+    #[expect(
+        clippy::large_futures,
+        reason = "the deadline owns and cancels the entire control operation"
+    )]
     let response = control_deadline(
         Duration::from_secs(15),
-        relay_https_post_json_inner(relay_origin, path_and_query, body),
+        relay_https_post_json_inner(
+            relay_origin,
+            path_and_query,
+            body,
+            strict_https,
+            options,
+            None,
+        ),
     )
     .await;
     response
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) async fn relay_https_post_json_with_outer_for_test(
+    relay_origin: &str,
+    path_and_query: &str,
+    body: &[u8],
+    strict_https: bool,
+    options: &DialOptions,
+    outer: Arc<ClientConfig>,
+) -> Result<HttpResponse, TransportError> {
+    #[expect(
+        clippy::large_futures,
+        reason = "the deadline owns and cancels the entire control operation"
+    )]
+    control_deadline(
+        Duration::from_secs(15),
+        relay_https_post_json_inner(
+            relay_origin,
+            path_and_query,
+            body,
+            strict_https,
+            options,
+            Some(outer),
+        ),
+    )
+    .await
 }
 
 async fn control_deadline<T>(
@@ -74,15 +135,19 @@ async fn relay_https_post_json_inner(
     relay_origin: &str,
     path_and_query: &str,
     body: &[u8],
+    strict_https: bool,
+    options: &DialOptions,
+    outer_override: Option<Arc<ClientConfig>>,
 ) -> Result<HttpResponse, TransportError> {
     if !path_and_query.starts_with('/') {
         return Err(TransportError::PairLink("relay request path".into()));
     }
 
-    let origin = parse_relay_origin(relay_origin)?;
+    let origin = parse_relay_origin_with_policy(relay_origin, strict_https)?;
     match origin.scheme {
         RelayScheme::Http => {
-            let tcp = connect(&origin.host, origin.port).await?;
+            let tcp = socket_util::connect_tcp(&origin.host, origin.port, CONNECT_TIMEOUT, options)
+                .await?;
             #[expect(
                 clippy::large_futures,
                 reason = "the copied transport future keeps its established stack layout; this site goes red if a later refactor shrinks it"
@@ -92,10 +157,11 @@ async fn relay_https_post_json_inner(
             response
         }
         RelayScheme::Https => {
-            let tcp = connect(&origin.host, origin.port).await?;
+            let tcp = socket_util::connect_tcp(&origin.host, origin.port, CONNECT_TIMEOUT, options)
+                .await?;
             let server_name = ServerName::try_from(origin.host.clone())
                 .map_err(|_| TransportError::Tls("relay server name".into()))?;
-            let connector = TlsConnector::from(relay::outer_config());
+            let connector = TlsConnector::from(outer_override.unwrap_or_else(relay::outer_config));
             // Bounded for the same reason the carrier's handshake is: reaching the peer
             // and completing a handshake with it are separate things, and a peer that
             // accepts the connection then goes silent must not park a control request
@@ -144,11 +210,31 @@ pub fn same_relay_origin(left: &str, right: &str) -> Result<bool, TransportError
         && left.port == right.port)
 }
 
+fn parse_relay_origin_with_policy(
+    origin: &str,
+    strict_https: bool,
+) -> Result<RelayOrigin, TransportError> {
+    if strict_https {
+        let canonical = spl_core::pairlink::canonicalize_strict_https_origin(origin)
+            .map_err(|e| TransportError::PairLink(format!("relay origin: {e}")))?;
+        return parse_relay_origin(&canonical);
+    }
+    parse_relay_origin(origin)
+}
+
 fn parse_relay_origin(origin: &str) -> Result<RelayOrigin, TransportError> {
-    let (scheme, rest, default_port) = if let Some(rest) = origin.strip_prefix("https://") {
-        (RelayScheme::Https, rest, 443)
-    } else if let Some(rest) = origin.strip_prefix("http://") {
-        (RelayScheme::Http, rest, 80)
+    let (scheme, rest, default_port) = if origin
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        (RelayScheme::Https, &origin[8..], 443)
+    } else if origin
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        (RelayScheme::Http, &origin[7..], 80)
     } else {
         return Err(TransportError::PairLink(
             "unsupported relay origin scheme".into(),
@@ -220,19 +306,6 @@ fn parse_port(port: &str) -> Result<u16, TransportError> {
     }
 }
 
-async fn connect(host: &str, port: u16) -> Result<TcpStream, TransportError> {
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| {
-            TransportError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "relay control connect timed out",
-            ))
-        })??;
-    tcp.set_nodelay(true).ok();
-    Ok(tcp)
-}
-
 async fn post_json_over_stream<S>(
     mut stream: S,
     authority: &str,
@@ -242,43 +315,46 @@ async fn post_json_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = build_request(authority, path_and_query, body);
+    let request = Zeroizing::new(build_request(authority, path_and_query, body));
     stream.write_all(&request).await?;
     stream.flush().await?;
 
-    let mut raw = Vec::new();
+    let mut raw = Zeroizing::new(Vec::new());
     let mut buf = [0u8; READ_BUF];
-    loop {
+    let result = loop {
         match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf)).await {
             Err(_) => {
-                return Err(TransportError::Io(io::Error::new(
+                break Err(TransportError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "relay control read timed out",
                 )));
             }
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => break Ok(()),
             Ok(Ok(n)) => {
                 if raw.len().saturating_add(n) > 64 * 1024 {
-                    return Err(TransportError::Pairing(
+                    break Err(TransportError::Pairing(
                         "relay control response too large".into(),
                     ));
                 }
                 raw.extend_from_slice(&buf[..n]);
                 if let Ok(response) = http::parse_response(&raw) {
                     if (100..200).contains(&response.status) {
-                        return Err(TransportError::Pairing(
+                        break Err(TransportError::Pairing(
                             "relay control response malformed".into(),
                         ));
                     }
                     if response_is_complete(&response, &raw) {
+                        buf.zeroize();
                         return Ok(response);
                     }
                 }
             }
-            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Ok(Err(e)) => return Err(TransportError::Io(e)),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
+            Ok(Err(e)) => break Err(TransportError::Io(e)),
         }
-    }
+    };
+    buf.zeroize();
+    result?;
 
     let response = http::parse_response(&raw)
         .map_err(|_| TransportError::Pairing("relay control response malformed".into()))?;
@@ -556,6 +632,170 @@ mod tests {
                 "expected Pairing error for 1xx (close_after_write={close_after_write}), got {error:?}"
             );
             sender.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "positive and negative SNI/WebPKI twins share one test CA fixture"
+    )]
+    async fn host_resolver_preserves_sni_and_webpki_hostname_for_relay_https_control() {
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ClientConfig, RootCertStore, ServerConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        use crate::socket_util::{DialOptions, HostResolver};
+
+        struct FixedResolver(SocketAddr);
+        impl HostResolver for FixedResolver {
+            fn resolve(&self, _host: &str, _port: u16) -> io::Result<Vec<SocketAddr>> {
+                Ok(vec![self.0])
+            }
+        }
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let outer = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+
+        // Positive twin: certificate SAN matches original DNS hostname while TCP dials loopback.
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_params = CertificateParams::new(vec!["relay.synthetic.test".to_string()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let observed_sni: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let observed_sni_task = Arc::clone(&observed_sni);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = TlsAcceptor::from(server_cfg).accept(tcp).await.unwrap();
+            *observed_sni_task.lock().unwrap() = tls.get_ref().1.server_name().map(str::to_owned);
+            let mut buf = [0u8; 512];
+            let _ = tls.read(&mut buf).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let options = DialOptions {
+            bind_ifindex: None,
+            resolver: Some(Arc::new(FixedResolver(addr))),
+        };
+        let origin = format!("HTTPS://relay.synthetic.test:{}", addr.port());
+        let resp = relay_https_post_json_with_outer_for_test(
+            &origin,
+            "/token/refresh",
+            b"{}",
+            true,
+            &options,
+            Arc::clone(&outer),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        server.await.unwrap();
+        assert_eq!(
+            observed_sni.lock().unwrap().as_deref(),
+            Some("relay.synthetic.test")
+        );
+
+        // Negative twin: server cert is for a different hostname -> WebPKI hostname check fails.
+        let wrong_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let wrong_params =
+            CertificateParams::new(vec!["wrong.synthetic.test".to_string()]).unwrap();
+        let wrong_cert = wrong_params
+            .signed_by(&wrong_key, &ca_cert, &ca_key)
+            .unwrap();
+        let wrong_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(wrong_cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(wrong_key.serialize_der())),
+            )
+            .unwrap(),
+        );
+        let wrong_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let wrong_addr = wrong_listener.local_addr().unwrap();
+        let wrong_server = tokio::spawn(async move {
+            let (tcp, _) = wrong_listener.accept().await.unwrap();
+            let _ = TlsAcceptor::from(wrong_cfg).accept(tcp).await;
+        });
+        let wrong_options = DialOptions {
+            bind_ifindex: None,
+            resolver: Some(Arc::new(FixedResolver(wrong_addr))),
+        };
+        let wrong_origin = format!("https://relay.synthetic.test:{}", wrong_addr.port());
+        let err = relay_https_post_json_with_outer_for_test(
+            &wrong_origin,
+            "/token/refresh",
+            b"{}",
+            true,
+            &wrong_options,
+            outer,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TransportError::Tls(_)),
+            "expected TLS hostname error, got {err:?}"
+        );
+        let _ = wrong_server.await;
+    }
+
+    #[test]
+    fn parse_relay_origin_rejects_multibyte_utf8_without_panicking() {
+        for multibyte in [
+            "€€€",
+            "€€€€",
+            "https€://link.solstone.app",
+            "http€://link.solstone.app",
+        ] {
+            assert!(
+                matches!(
+                    validate_relay_origin(multibyte),
+                    Err(TransportError::PairLink(_))
+                ),
+                "multibyte UTF-8 origin {multibyte:?} must reject cleanly"
+            );
         }
     }
 }

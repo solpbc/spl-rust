@@ -98,6 +98,8 @@ pub use relay_http::{same_relay_origin, validate_relay_origin};
 pub mod relay_pairing;
 pub mod relay_token;
 pub mod request;
+pub mod session;
+pub mod socket_util;
 pub(crate) mod spki_pin;
 pub mod tls;
 
@@ -115,6 +117,8 @@ pub use relay_pairing::{
     PairingMaterial, pair_over_carrier, pair_over_relay, pair_over_relay_observed,
 };
 pub use request::{ReplayPolicy, RequestError, RequestOptions, RequestOutcome, SelectedPath};
+pub use socket_util::{DialOptions, HostResolver};
+pub use spl_core::mux::PeerResetReason;
 
 use std::fmt;
 use std::io;
@@ -364,21 +368,37 @@ pub(crate) fn prefer_refusal(
     }
 }
 
+/// Extract the raw TLS alert code from an I/O error carrying a rustls
+/// [`AlertDescription`], excluding `close_notify` (`0`) which signals orderly
+/// close rather than a refusal.
+#[must_use]
+pub fn tls_alert_code(error: &io::Error) -> Option<u8> {
+    match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<RustlsError>())
+    {
+        Some(RustlsError::AlertReceived(AlertDescription::CloseNotify)) => None,
+        Some(RustlsError::AlertReceived(alert)) => Some(u8::from(*alert)),
+        _ => None,
+    }
+}
+
 /// Classify a TLS refusal on an authenticated connection, without retaining
 /// peer-controlled detail.
 ///
 /// Call this only once the handshake has completed and before the peer has
 /// sent any application data: that is when a journal's verdict on the client
 /// certificate arrives. Access denied (49) and certificate unknown (46) have
-/// their own variants. Any other received alert is a
+/// their own variants. Any other received alert except `close_notify` (0) is a
 /// [`TransportError::TlsRefused`]. Everything else, including a plain socket
-/// error, a timeout, or a peer that does not speak TLS, is not a refusal and
-/// returns `None`.
+/// error, a timeout, `close_notify`, or a peer that does not speak TLS, is not
+/// a refusal and returns `None`.
 pub(crate) fn classify_tls_refusal(error: &io::Error) -> Option<TransportError> {
     match error
         .get_ref()
         .and_then(|source| source.downcast_ref::<RustlsError>())
     {
+        Some(RustlsError::AlertReceived(AlertDescription::CloseNotify)) => None,
         Some(RustlsError::AlertReceived(AlertDescription::AccessDenied)) => {
             Some(TransportError::TlsAccessDenied)
         }
@@ -829,5 +849,36 @@ mod tests {
             classify_direct_pairing_refusal(&io::Error::from(io::ErrorKind::ConnectionReset))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn tls_alert_code_and_classify_tls_refusal_exclude_close_notify() {
+        let close_notify = tls_io_error(RustlsError::AlertReceived(AlertDescription::CloseNotify));
+        assert_eq!(tls_alert_code(&close_notify), None);
+        assert!(classify_tls_refusal(&close_notify).is_none());
+
+        let access_denied =
+            tls_io_error(RustlsError::AlertReceived(AlertDescription::AccessDenied));
+        assert_eq!(tls_alert_code(&access_denied), Some(49));
+        assert!(matches!(
+            classify_tls_refusal(&access_denied),
+            Some(TransportError::TlsAccessDenied)
+        ));
+
+        let cert_unknown = tls_io_error(RustlsError::AlertReceived(
+            AlertDescription::CertificateUnknown,
+        ));
+        assert_eq!(tls_alert_code(&cert_unknown), Some(46));
+        assert!(matches!(
+            classify_tls_refusal(&cert_unknown),
+            Some(TransportError::TlsCertificateUnknown)
+        ));
+
+        let unassigned = tls_io_error(RustlsError::AlertReceived(AlertDescription::Unknown(200)));
+        assert_eq!(tls_alert_code(&unassigned), Some(200));
+        assert!(matches!(
+            classify_tls_refusal(&unassigned),
+            Some(TransportError::TlsRefused)
+        ));
     }
 }

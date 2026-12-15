@@ -51,7 +51,7 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use spl_core::bridge::{
     self, BOOTSTRAP_ROUTE, BridgeNames, FailureCategory, RejectReason, RequestFramingError,
@@ -64,11 +64,19 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::DialedCarrier;
-use crate::handshake::RefusalTracker;
-use crate::journal_bridge_carrier::{BodyTx, MuxCarrier, OpenedStream};
+use crate::handshake::{PersistedRefusalState, RefusalTracker};
+use crate::journal_bridge_carrier::{
+    BodyTx, KeepalivePolicy, MuxCarrier, MuxCarrierOptions, OpenedStream,
+};
 use crate::{TransportError, transport_error_code};
+
+pub use crate::handshake::PersistedRefusalState as BridgeRefusalState;
+pub use crate::journal_bridge_carrier::{
+    CarrierStatsSnapshot, KeepalivePolicy as BridgeKeepalivePolicy,
+};
 
 const READ_BUF_BYTES: usize = 4096;
 
@@ -298,13 +306,15 @@ impl BrowserAuthorizer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .issue(
-                token.clone(),
+                token.as_str().to_owned(),
                 self.started.elapsed().as_millis(),
                 path.to_owned(),
             );
         Ok(format!(
-            "http://127.0.0.1:{}{}?token={token}",
-            self.port, BOOTSTRAP_ROUTE
+            "http://127.0.0.1:{}{}?token={}",
+            self.port,
+            BOOTSTRAP_ROUTE,
+            token.as_str()
         ))
     }
 
@@ -439,13 +449,23 @@ pub(crate) fn lock_status(status: &SharedStatus) -> StatusGuard<'_> {
 }
 
 pub(crate) fn new_status() -> SharedStatus {
+    new_status_with_refusals(None, 0)
+}
+
+pub(crate) fn new_status_with_refusals(
+    initial: Option<PersistedRefusalState>,
+    now_unix_ms: i64,
+) -> SharedStatus {
+    let refusals = initial.map_or_else(RefusalTracker::new, |state| {
+        RefusalTracker::from_persisted(state, now_unix_ms)
+    });
     let snapshot = JournalBridgeStatus {
         listener_active: false,
         contacted: false,
         carrier_live: false,
-        terminal_reason: None,
-        last_failure: None,
-        refusals: 0,
+        terminal_reason: refusals.stop(),
+        last_failure: refusals.last_failure(),
+        refusals: refusals.refusals(),
         active_requests: 0,
     };
     let (events, _) = broadcast::channel(STATUS_EVENT_CAPACITY);
@@ -453,11 +473,18 @@ pub(crate) fn new_status() -> SharedStatus {
         record: Mutex::new(StatusRecord {
             snapshot,
             current_carrier: None,
-            refusals: RefusalTracker::new(),
+            refusals,
             attempt: 0,
         }),
         events,
     })
+}
+
+pub(crate) fn persisted_refusal_state(
+    status: &SharedStatus,
+    now_unix_ms: i64,
+) -> PersistedRefusalState {
+    lock_status(status).refusals.to_persisted(now_unix_ms)
 }
 
 /// Stop the bridge for access denied, whether or not the attempt was resolved.
@@ -734,12 +761,64 @@ impl AuthenticatedBridgeHandle {
     }
 }
 
+/// Outcome of binding the loopback proxy listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackBinding {
+    /// Bound IPv4 loopback port.
+    pub port: u16,
+    /// Whether the requested preferred port was bound (`true` when `requested == 0`
+    /// or the preferred port succeeded).
+    pub used_preferred: bool,
+    /// Reason an ephemeral port was chosen instead of the preferred port, if any.
+    pub fallback_reason: Option<String>,
+}
+
+/// Additive extensions for [`start_with_extensions`] keeping [`BridgePolicy`]
+/// unchanged for existing callers.
+pub struct BridgeExtensions {
+    /// Retry a busy preferred port and fall back to ephemeral port `0` if still occupied.
+    pub preferred_port_fallback: bool,
+    /// Retry budget in milliseconds when `preferred_port_fallback` is enabled (50 ms step).
+    pub preferred_port_retry_ms: u64,
+    /// Caller-supplied process-scoped capability cookie value (wiped on drop).
+    /// Disables `/_bridge/bootstrap` automatically when set.
+    pub fixed_capability: Option<Zeroizing<String>>,
+    /// Explicitly disable `/_bridge/bootstrap`, returning `403` on requests to it.
+    pub disable_bootstrap: bool,
+    /// Optional diagnostic response header emitted on `403` loopback refusals
+    /// (for example `"X-SPL-Loopback-Refused"`).
+    pub refusal_header_name: Option<String>,
+    /// Optional 64-bit request body limit overriding `BridgePolicy::max_request_body_bytes`.
+    pub max_request_body_bytes_u64: Option<u64>,
+    /// Optional persisted refusal tracker seed `(state, now_unix_ms)`.
+    pub initial_refusals: Option<(PersistedRefusalState, i64)>,
+    /// Optional keepalive policy for newly created bridge carriers.
+    pub keepalive: Option<KeepalivePolicy>,
+}
+
+impl Default for BridgeExtensions {
+    fn default() -> Self {
+        Self {
+            preferred_port_fallback: false,
+            preferred_port_retry_ms: 250,
+            fixed_capability: None,
+            disable_bootstrap: false,
+            refusal_header_name: None,
+            max_request_body_bytes_u64: None,
+            initial_refusals: None,
+            keepalive: None,
+        }
+    }
+}
+
 /// Running loopback journal bridge and its shutdown controls.
 pub struct JournalBridgeHandle {
+    binding: LoopbackBinding,
     port: u16,
     capability: CapabilityState,
     capability_cookie_name: String,
     browser_authorizer: Option<BrowserAuthorizer>,
+    disable_bootstrap: bool,
     authenticated: AuthenticatedConnections,
     status: SharedStatus,
     shutdown: oneshot::Sender<()>,
@@ -805,6 +884,11 @@ impl JournalBridgeHandle {
         self.port
     }
 
+    /// Return the full loopback bind result (preferred vs ephemeral fallback).
+    pub fn binding(&self) -> LoopbackBinding {
+        self.binding.clone()
+    }
+
     /// Whether the loopback listener has accepted at least one TCP connection.
     /// Write-once observation flag (set at accept, before HTTP parse).
     pub fn contacted(&self) -> bool {
@@ -823,7 +907,7 @@ impl JournalBridgeHandle {
 
     /// Return the reusable URL only for the static bootstrap mode.
     pub fn bootstrap_url(&self) -> Option<String> {
-        if self.browser_authorizer.is_some() {
+        if self.disable_bootstrap || self.browser_authorizer.is_some() {
             return None;
         }
         self.capability.value().map(|capability| {
@@ -881,14 +965,14 @@ impl JournalBridgeHandle {
 
 #[derive(Clone)]
 enum CapabilityState {
-    Enabled(Arc<String>),
+    Enabled(Arc<Zeroizing<String>>),
     Disabled,
 }
 
 impl CapabilityState {
     fn value(&self) -> Option<&str> {
         match self {
-            Self::Enabled(capability) => Some(capability),
+            Self::Enabled(capability) => Some(capability.as_str()),
             Self::Disabled => None,
         }
     }
@@ -905,6 +989,8 @@ impl CapabilityState {
 struct LoopbackState {
     capability: CapabilityState,
     browser_authorizer: Option<BrowserAuthorizer>,
+    disable_bootstrap: bool,
+    refusal_header_name: Option<String>,
     port: u16,
     journal_hosts: Vec<String>,
     loopback_origin: String,
@@ -916,6 +1002,7 @@ struct LoopbackState {
 )]
 struct BridgeRuntime {
     carrier: Arc<MuxCarrier>,
+    owns_carrier: bool,
     status: SharedStatus,
     loopback: Option<LoopbackState>,
     bridge_names: BridgeNames,
@@ -923,7 +1010,7 @@ struct BridgeRuntime {
     local_response:
         Arc<dyn Fn(&RequestHead, &JournalBridgeStatus) -> Option<LocalResponse> + Send + Sync>,
     attribution_headers: Arc<dyn Fn(&RequestHead) -> Vec<(String, String)> + Send + Sync>,
-    max_request_body_bytes: usize,
+    max_request_body_bytes: u64,
 }
 
 impl BridgeRuntime {
@@ -956,8 +1043,48 @@ pub enum BridgeStartError {
 /// fails while the gate is enabled, or [`BridgeStartError::Bind`] for loopback
 /// listener failures.
 pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, BridgeStartError> {
+    start_with_extensions(config, BridgeExtensions::default()).await
+}
+
+/// Start a bridge bound to IPv4 loopback with additive [`BridgeExtensions`].
+///
+/// # Errors
+///
+/// Returns [`BridgeStartError::Capability`] if secure capability generation
+/// fails while the gate is enabled, or [`BridgeStartError::Bind`] for loopback
+/// listener failures.
+pub async fn start_with_extensions(
+    config: JournalBridgeConfig,
+    extensions: BridgeExtensions,
+) -> Result<JournalBridgeHandle, BridgeStartError> {
+    let (initial_refusals, now_unix_ms) = extensions
+        .initial_refusals
+        .map_or((None, 0), |(state, now)| (Some(state), now));
+    let status = new_status_with_refusals(initial_refusals, now_unix_ms);
+    let carrier_options = MuxCarrierOptions {
+        keepalive: extensions.keepalive.unwrap_or_default(),
+        ..MuxCarrierOptions::default()
+    };
+    let carrier = Arc::new(MuxCarrier::with_options(
+        config.opener.clone(),
+        carrier_options,
+        status,
+    ));
+    start_with_extensions_on_carrier(config, extensions, carrier, true).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "bridge startup keeps listener binding, capability setup, and runtime wiring in one place"
+)]
+pub(crate) async fn start_with_extensions_on_carrier(
+    config: JournalBridgeConfig,
+    extensions: BridgeExtensions,
+    carrier: Arc<MuxCarrier>,
+    owns_carrier: bool,
+) -> Result<JournalBridgeHandle, BridgeStartError> {
     let JournalBridgeConfig {
-        opener,
+        opener: _,
         bridge_names,
         endpoint_hosts,
         policy,
@@ -971,34 +1098,38 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
         attribution_headers,
         max_request_body_bytes,
     } = policy;
+    let BridgeExtensions {
+        preferred_port_fallback,
+        preferred_port_retry_ms,
+        fixed_capability,
+        disable_bootstrap,
+        refusal_header_name,
+        max_request_body_bytes_u64,
+        initial_refusals: _,
+        keepalive: _,
+    } = extensions;
     let mut journal_hosts = Vec::with_capacity(endpoint_hosts.len() + 1);
     // No `spl.local` occurrence exists in the vendored `.proto-ref/` mirror;
     // it remains the conventional hostname for transport redirect rewriting.
     journal_hosts.push("spl.local".to_string());
     journal_hosts.extend(endpoint_hosts);
-    let status = new_status();
-    let carrier = Arc::new(MuxCarrier::new(opener, status.clone()));
+    let status = carrier.status().clone();
+    let disable_bootstrap = disable_bootstrap || fixed_capability.is_some();
 
-    let capability = match capability_gate {
-        CapabilityGate::Enabled => CapabilityState::Enabled(Arc::new(mint_capability()?)),
-        CapabilityGate::Disabled => CapabilityState::Disabled,
+    let capability = match (capability_gate, fixed_capability) {
+        (CapabilityGate::Enabled, Some(fixed)) => CapabilityState::Enabled(Arc::new(fixed)),
+        (CapabilityGate::Enabled, None) => CapabilityState::Enabled(Arc::new(mint_capability()?)),
+        (CapabilityGate::Disabled, _) => CapabilityState::Disabled,
     };
-    let listener = match TcpListener::bind(("127.0.0.1", requested_port)).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(
-                target: "journal_bridge",
-                category = FailureCategory::LocalBind.token(),
-                error_kind = ?error.kind()
-            );
-            return Err(BridgeStartError::Bind(error));
-        }
-    };
-    let port = listener
-        .local_addr()
-        .map_err(BridgeStartError::Bind)?
-        .port();
-    let browser_authorizer = (capability.value().is_some()
+    let (listener, binding) = bind_loopback_listener(
+        requested_port,
+        preferred_port_fallback,
+        preferred_port_retry_ms,
+    )
+    .await?;
+    let port = binding.port;
+    let browser_authorizer = (!disable_bootstrap
+        && capability.value().is_some()
         && bootstrap_mode == BootstrapMode::OneTimeToken)
         .then(|| BrowserAuthorizer {
             port,
@@ -1006,12 +1137,16 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
             tokens: Arc::new(Mutex::new(bridge::BootstrapTokens::default())),
         });
     let capability_cookie_name = bridge_names.capability_cookie_name.clone();
+    let effective_max_body = max_request_body_bytes_u64.unwrap_or(max_request_body_bytes as u64);
     let runtime = Arc::new(BridgeRuntime {
         carrier,
+        owns_carrier,
         status: status.clone(),
         loopback: Some(LoopbackState {
             capability: capability.clone(),
             browser_authorizer: browser_authorizer.clone(),
+            disable_bootstrap,
+            refusal_header_name,
             port,
             journal_hosts,
             loopback_origin: format!("http://127.0.0.1:{port}"),
@@ -1020,7 +1155,7 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
         stream_response,
         local_response,
         attribution_headers,
-        max_request_body_bytes,
+        max_request_body_bytes: effective_max_body,
     });
     let (shutdown, shutdown_rx) = oneshot::channel();
     let (connection_shutdown, connection_shutdown_rx) = watch::channel(false);
@@ -1040,10 +1175,12 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
     ));
 
     Ok(JournalBridgeHandle {
+        binding,
         port,
         capability,
         capability_cookie_name,
         browser_authorizer,
+        disable_bootstrap,
         authenticated: AuthenticatedConnections {
             sender: authenticated_tx,
         },
@@ -1051,6 +1188,74 @@ pub async fn start(config: JournalBridgeConfig) -> Result<JournalBridgeHandle, B
         shutdown,
         join,
     })
+}
+
+async fn bind_loopback_listener(
+    requested_port: u16,
+    fallback: bool,
+    retry_ms: u64,
+) -> Result<(TcpListener, LoopbackBinding), BridgeStartError> {
+    let retry_budget = Duration::from_millis(retry_ms);
+    let started = tokio::time::Instant::now();
+    loop {
+        match TcpListener::bind(("127.0.0.1", requested_port)).await {
+            Ok(listener) => {
+                let port = listener
+                    .local_addr()
+                    .map_err(BridgeStartError::Bind)?
+                    .port();
+                return Ok((
+                    listener,
+                    LoopbackBinding {
+                        port,
+                        used_preferred: true,
+                        fallback_reason: None,
+                    },
+                ));
+            }
+            Err(error)
+                if requested_port != 0
+                    && fallback
+                    && error.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                if started.elapsed() < retry_budget {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+                    Ok(listener) => listener,
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            target: "journal_bridge",
+                            category = FailureCategory::LocalBind.token(),
+                            error_kind = ?fallback_err.kind()
+                        );
+                        return Err(BridgeStartError::Bind(fallback_err));
+                    }
+                };
+                let port = listener
+                    .local_addr()
+                    .map_err(BridgeStartError::Bind)?
+                    .port();
+                return Ok((
+                    listener,
+                    LoopbackBinding {
+                        port,
+                        used_preferred: false,
+                        fallback_reason: Some("addr_in_use".to_string()),
+                    },
+                ));
+            }
+            Err(error) => {
+                tracing::error!(
+                    target: "journal_bridge",
+                    category = FailureCategory::LocalBind.token(),
+                    error_kind = ?error.kind()
+                );
+                return Err(BridgeStartError::Bind(error));
+            }
+        }
+    }
 }
 
 /// Start a listenerless bridge serving only consumer-authenticated local streams.
@@ -1076,13 +1281,14 @@ pub fn start_authenticated(config: AuthenticatedBridgeConfig) -> AuthenticatedBr
     let carrier = Arc::new(MuxCarrier::new(opener, status.clone()));
     let runtime = Arc::new(BridgeRuntime {
         carrier,
+        owns_carrier: true,
         status: status.clone(),
         loopback: None,
         bridge_names,
         stream_response,
         local_response,
         attribution_headers,
-        max_request_body_bytes,
+        max_request_body_bytes: max_request_body_bytes as u64,
     });
     let (shutdown, shutdown_rx) = oneshot::channel();
     let (connection_shutdown, connection_shutdown_rx) = watch::channel(false);
@@ -1111,7 +1317,7 @@ pub fn start_authenticated(config: AuthenticatedBridgeConfig) -> AuthenticatedBr
     }
 }
 
-fn mint_capability() -> Result<String, BridgeStartError> {
+fn mint_capability() -> Result<Zeroizing<String>, BridgeStartError> {
     let mut bytes = [0u8; 32];
     rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
@@ -1121,7 +1327,9 @@ fn mint_capability() -> Result<String, BridgeStartError> {
                 "journal bridge capability rng: {error:?}"
             )))
         })?;
-    Ok(hex_encode(&bytes))
+    let encoded = Zeroizing::new(hex_encode(&bytes));
+    bytes.zeroize();
+    Ok(encoded)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1174,6 +1382,7 @@ async fn accept_loop(
                 let Ok((stream, _)) = accepted else {
                     continue;
                 };
+                crate::socket_util::configure_tcp_stream(&stream);
                 let request_guard = ActiveRequestGuard::new(runtime.status.clone(), true);
                 requests.spawn(handle_conn(
                     stream,
@@ -1203,7 +1412,9 @@ async fn accept_loop(
     // Streams still queued were never accepted; dropping them closes them.
     drop(authenticated);
     let _ = connection_shutdown.send(true);
-    runtime.carrier.shutdown().await;
+    if runtime.owns_carrier {
+        runtime.carrier.shutdown().await;
+    }
     while requests.join_next().await.is_some() {}
     drop(listener_guard);
     let snapshot = status_snapshot(&runtime.status);
@@ -1218,6 +1429,10 @@ async fn accept_loop(
     snapshot
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "loopback connection handling keeps head validation, bootstrap, refusal, local response, and forwarding together"
+)]
 async fn handle_conn<S: LocalIo>(
     mut stream: S,
     admission: Admission,
@@ -1225,16 +1440,36 @@ async fn handle_conn<S: LocalIo>(
     _request_guard: ActiveRequestGuard,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let Some(validated) = until_shutdown(
+    let refusal_header_name = runtime
+        .loopback
+        .as_ref()
+        .and_then(|lb| lb.refusal_header_name.as_deref());
+    let Some(validated_res) = until_shutdown(
         &mut shutdown,
-        read_validated_request_head(&mut stream, runtime.max_request_body_bytes),
+        read_validated_request_head(
+            &mut stream,
+            runtime.max_request_body_bytes,
+            refusal_header_name,
+        ),
     )
     .await
     else {
         return;
     };
-    let Some(validated) = validated else {
-        return;
+    let validated = match validated_res {
+        HeadReadOutcome::Ok(validated) => validated,
+        HeadReadOutcome::OversizeRefused => {
+            runtime
+                .carrier
+                .stats()
+                .capability_refusals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(hdr) = refusal_header_name {
+                write_refusal_and_drain(stream, "", hdr, "oversize", &mut shutdown).await;
+            }
+            return;
+        }
+        HeadReadOutcome::Done => return,
     };
     let declared_body_len = validated.declared_body_len;
     let request_head = validated.head;
@@ -1255,15 +1490,48 @@ async fn handle_conn<S: LocalIo>(
 
     let bootstrap = match admission {
         Admission::Loopback => runtime.loopback.as_ref().and_then(|loopback| {
+            if loopback.disable_bootstrap && request_head.path() == BOOTSTRAP_ROUTE {
+                return Some((loopback, None));
+            }
             loopback
                 .capability
                 .bootstrap_capability(request_head.path())
-                .map(|capability| (loopback, capability))
+                .map(|capability| (loopback, Some(capability)))
         }),
         Admission::Authenticated => None,
     };
 
-    if let Some((loopback, capability)) = bootstrap {
+    if let Some((loopback, maybe_capability)) = bootstrap {
+        let Some(capability) = maybe_capability else {
+            let reason = if bridge::check_loopback_host(&request_head, loopback.port).is_err() {
+                RejectReason::BadHost
+            } else {
+                RejectReason::BadCapability
+            };
+            log_capability_reject(reason);
+            runtime
+                .carrier
+                .stats()
+                .capability_refusals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(hdr) = refusal_header_name {
+                write_refusal_and_drain(
+                    stream,
+                    &request_head.method,
+                    hdr,
+                    reason.token(),
+                    &mut shutdown,
+                )
+                .await;
+            } else {
+                let _ = until_shutdown(
+                    &mut shutdown,
+                    write_local_text(&mut stream, &request_head.method, 403, b"forbidden"),
+                )
+                .await;
+            }
+            return;
+        };
         log_local_request(&request_head, "bootstrap");
         let _ = until_shutdown(
             &mut shutdown,
@@ -1282,11 +1550,27 @@ async fn handle_conn<S: LocalIo>(
 
     if let Err(reason) = admit(admission, &request_head, &runtime) {
         log_capability_reject(reason);
-        let _ = until_shutdown(
-            &mut shutdown,
-            write_local_text(&mut stream, &request_head.method, 403, b"forbidden"),
-        )
-        .await;
+        runtime
+            .carrier
+            .stats()
+            .capability_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(hdr) = refusal_header_name {
+            write_refusal_and_drain(
+                stream,
+                &request_head.method,
+                hdr,
+                reason.token(),
+                &mut shutdown,
+            )
+            .await;
+        } else {
+            let _ = until_shutdown(
+                &mut shutdown,
+                write_local_text(&mut stream, &request_head.method, 403, b"forbidden"),
+            )
+            .await;
+        }
         return;
     }
 
@@ -1600,13 +1884,14 @@ struct LocalBodyUpload {
     sender: Option<BodyTx>,
     prefix: Vec<u8>,
     prefix_offset: usize,
-    read_bytes: usize,
-    declared_body_len: usize,
+    read_bytes: u64,
+    declared_body_len: u64,
 }
 
 impl LocalBodyUpload {
-    fn new(sender: BodyTx, mut prefix: Vec<u8>, declared_body_len: usize) -> Self {
-        prefix.truncate(declared_body_len);
+    fn new(sender: BodyTx, mut prefix: Vec<u8>, declared_body_len: u64) -> Self {
+        let prefix_cap = usize::try_from(declared_body_len).unwrap_or(usize::MAX);
+        prefix.truncate(prefix_cap);
         let mut upload = Self {
             sender: Some(sender),
             prefix,
@@ -1642,7 +1927,8 @@ impl LocalBodyUpload {
         };
 
         if self.prefix_offset < self.prefix.len() {
-            let count = (self.prefix.len() - self.prefix_offset).min(remaining);
+            let avail = (self.prefix.len() - self.prefix_offset) as u64;
+            let count = usize::try_from(avail.min(remaining)).unwrap_or(READ_BUF_BYTES);
             let reservation = sender
                 .reserve(count)
                 .await
@@ -1653,9 +1939,10 @@ impl LocalBodyUpload {
                 .await
                 .map_err(BodyAdvanceError::Pipe)?;
             self.prefix_offset += count;
-            self.read_bytes += count;
+            self.read_bytes += count as u64;
         } else {
-            let count = remaining.min(READ_BUF_BYTES);
+            let count =
+                usize::try_from(remaining.min(READ_BUF_BYTES as u64)).unwrap_or(READ_BUF_BYTES);
             let reservation = reserve_or_closed(sender, read, count).await?;
             let Some(reservation) = reservation else {
                 self.stop();
@@ -1675,7 +1962,7 @@ impl LocalBodyUpload {
                 .send_reserved(reservation, bytes)
                 .await
                 .map_err(BodyAdvanceError::Pipe)?;
-            self.read_bytes += count;
+            self.read_bytes += count as u64;
         }
 
         if self.read_bytes == self.declared_body_len {
@@ -1832,6 +2119,9 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
             return ResponseControl::Continue;
         }
 
+        // Any subsequent head (for example a final 200 replacing an interim 1xx)
+        // supersedes a previously deferred interim head.
+        self.deferred_head = None;
         let headers = self.runtime.response_headers(&head.headers);
         let body_permitted = http::status_permits_body(head.status);
         // A finite streamed body keeps the length the journal declared, so a
@@ -1842,6 +2132,14 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
         // upstream field, so this is the only length header written.
         let content_length =
             response_content_length(&self.request_head.method, head.status, &head.headers, None);
+        if (100..=199).contains(&head.status) {
+            self.deferred_head = Some(DeferredHead {
+                status: head.status,
+                headers,
+                content_length,
+            });
+            return ResponseControl::Continue;
+        }
         if self.request_head.method != "HEAD" {
             self.declared_len = content_length;
             if !body_permitted || content_length == Some(0) {
@@ -1891,9 +2189,10 @@ impl<'a, W: AsyncWrite + Unpin> ResponseForwarder<'a, W> {
             return ResponseControl::Continue;
         }
         if self.deferred_head.is_some() {
-            // A body after an empty declaration: the head is still unwritten,
-            // so this becomes a local 502.
-            return if bytes.is_empty() {
+            // A body after an empty declaration on non-HEAD requests: the head
+            // is still unwritten, so this becomes a local 502. HEAD ignores
+            // stray response bytes (matching buffered mode).
+            return if self.request_head.method == "HEAD" || bytes.is_empty() {
                 ResponseControl::Continue
             } else {
                 ResponseControl::Incomplete
@@ -2054,7 +2353,7 @@ struct UpstreamRequest<'a> {
     head: &'a RequestHead,
     headers: &'a [(String, String)],
     body_prefix: Vec<u8>,
-    declared_body_len: usize,
+    declared_body_len: u64,
     response_mode: ResponseMode,
 }
 
@@ -2066,11 +2365,12 @@ async fn forward_upstream<S: LocalIo>(
 ) {
     let opened = until_shutdown(
         shutdown,
-        runtime.carrier.open_stream(
+        runtime.carrier.open_stream_u64(
             &request.head.method,
             &request.head.target,
             request.headers,
             request.declared_body_len,
+            false,
         ),
     )
     .await;
@@ -2224,28 +2524,46 @@ fn log_upstream_io_failure() {
 enum RequestReadError {
     Io,
     Invalid,
+    Oversize,
 }
 
 struct ValidatedLocalRequestHead {
     head: RequestHead,
-    declared_body_len: usize,
+    declared_body_len: u64,
     body_prefix: Vec<u8>,
+}
+
+enum HeadReadOutcome {
+    Ok(ValidatedLocalRequestHead),
+    OversizeRefused,
+    Done,
 }
 
 async fn read_validated_request_head<S: LocalIo>(
     stream: &mut S,
-    max_request_body_bytes: usize,
-) -> Option<ValidatedLocalRequestHead> {
+    max_request_body_bytes: u64,
+    refusal_header_name: Option<&str>,
+) -> HeadReadOutcome {
     let (head_bytes, body_prefix) = match read_request_head(stream).await {
         Ok(request) => request,
+        Err(RequestReadError::Oversize) => {
+            if refusal_header_name.is_some() {
+                return HeadReadOutcome::OversizeRefused;
+            }
+            write_local_text(stream, "", 400, b"bad request").await;
+            return HeadReadOutcome::Done;
+        }
         Err(RequestReadError::Invalid) => {
             write_local_text(stream, "", 400, b"bad request").await;
-            return None;
+            return HeadReadOutcome::Done;
         }
-        Err(RequestReadError::Io) => return None,
+        Err(RequestReadError::Io) => return HeadReadOutcome::Done,
     };
-    let validated = match bridge::parse_request_head(&head_bytes) {
+    let validated = match bridge::parse_request_head_u64(&head_bytes) {
         Ok(validated) => validated,
+        Err(RequestFramingError::HeadTooLarge) if refusal_header_name.is_some() => {
+            return HeadReadOutcome::OversizeRefused;
+        }
         Err(error) => {
             let status = framing_error_status(error);
             let body = if status == 417 {
@@ -2254,18 +2572,66 @@ async fn read_validated_request_head<S: LocalIo>(
                 b"bad request".as_slice()
             };
             write_local_text(stream, "", status, body).await;
-            return None;
+            return HeadReadOutcome::Done;
         }
     };
     if validated.content_length > max_request_body_bytes {
         write_local_text(stream, &validated.head.method, 413, b"payload too large").await;
-        return None;
+        return HeadReadOutcome::Done;
     }
-    Some(ValidatedLocalRequestHead {
+    HeadReadOutcome::Ok(ValidatedLocalRequestHead {
         head: validated.head,
         declared_body_len: validated.content_length,
         body_prefix,
     })
+}
+
+/// Write a `403` loopback refusal with `<header_name>: <reason>`, flush,
+/// half-close the write side (FIN), and briefly drain unread request-body bytes
+/// (bounded at 2 s) so streaming upload clients read `403` cleanly without a
+/// TCP RST.
+async fn write_refusal_and_drain<S: LocalIo>(
+    stream: S,
+    method: &str,
+    header_name: &str,
+    reason: &str,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    let (mut read, mut write) = stream.split_io();
+    let body = b"forbidden";
+    let header_name = safe_content_type(header_name).trim();
+    let reason = safe_content_type(reason).trim();
+    let mut response = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n".to_string();
+    if !header_name.is_empty() {
+        response.push_str(header_name);
+        response.push_str(": ");
+        response.push_str(reason);
+        response.push_str("\r\n");
+    }
+    response.push_str("Content-Length: ");
+    response.push_str(&body.len().to_string());
+    response.push_str("\r\nConnection: close\r\n\r\n");
+    let _ = until_shutdown(shutdown, async {
+        let _ = write.write_all(response.as_bytes()).await;
+        if method != "HEAD" {
+            let _ = write.write_all(body).await;
+        }
+        let _ = write.flush().await;
+        let _ = write.shutdown().await;
+    })
+    .await;
+
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut sink = [0u8; READ_BUF_BYTES];
+    let _ = until_shutdown(shutdown, async {
+        loop {
+            match tokio::time::timeout_at(drain_deadline, read.read(&mut sink)).await {
+                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
 }
 
 async fn read_request_head<S: AsyncRead + Unpin>(
@@ -2276,7 +2642,7 @@ async fn read_request_head<S: AsyncRead + Unpin>(
     loop {
         let remaining = bridge::MAX_REQUEST_HEAD_BYTES - received.len();
         if remaining == 0 {
-            return Err(RequestReadError::Invalid);
+            return Err(RequestReadError::Oversize);
         }
         let read_bound = remaining.min(READ_BUF_BYTES);
         let n = stream
@@ -2639,5 +3005,74 @@ mod tests {
         assert_eq!(upstream_content_length(&headers), Some(300_000_000_000_u64));
         assert_eq!(reason_phrase(206), "Partial Content");
         assert_eq!(reason_phrase(416), "Range Not Satisfiable");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_url_is_none_when_bootstrap_disabled_or_fixed_capability_set() {
+        struct NoopOpener;
+        impl CarrierOpener for NoopOpener {
+            fn dial_carrier(
+                &self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<DialedCarrier, TransportError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(TransportError::NoEndpoint) })
+            }
+
+            fn proxy_headers(
+                &self,
+                upstream_headers: &[(String, String)],
+            ) -> Result<Vec<(String, String)>, TransportError> {
+                Ok(upstream_headers.to_vec())
+            }
+        }
+
+        let test_names = || BridgeNames::loopback_only("spl_loopback");
+
+        let handle_fixed = start_with_extensions(
+            JournalBridgeConfig {
+                opener: Arc::new(NoopOpener),
+                bridge_names: test_names(),
+                endpoint_hosts: Vec::new(),
+                policy: BridgePolicy {
+                    port: 0,
+                    bootstrap_mode: BootstrapMode::StaticCapability,
+                    ..BridgePolicy::default()
+                },
+            },
+            BridgeExtensions {
+                fixed_capability: Some(zeroize::Zeroizing::new("fixed-secret-cap-value".into())),
+                ..BridgeExtensions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(handle_fixed.bootstrap_url(), None);
+        let _ = handle_fixed.shutdown_and_wait().await;
+
+        let handle_disabled = start_with_extensions(
+            JournalBridgeConfig {
+                opener: Arc::new(NoopOpener),
+                bridge_names: test_names(),
+                endpoint_hosts: Vec::new(),
+                policy: BridgePolicy {
+                    port: 0,
+                    bootstrap_mode: BootstrapMode::StaticCapability,
+                    ..BridgePolicy::default()
+                },
+            },
+            BridgeExtensions {
+                disable_bootstrap: true,
+                ..BridgeExtensions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(handle_disabled.bootstrap_url(), None);
+        let _ = handle_disabled.shutdown_and_wait().await;
     }
 }

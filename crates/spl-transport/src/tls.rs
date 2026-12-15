@@ -421,6 +421,79 @@ pub fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, TransportE
         .map_err(|e| TransportError::Tls(format!("bad certificate PEM: {e}")))
 }
 
+/// Extract the canonical journal ID from a self-signed P-256 CA certificate PEM.
+///
+/// # Errors
+///
+/// Returns a TLS or crypto error when `ca_pem` does not contain a valid
+/// self-signed EC P-256 CA certificate.
+pub fn extract_ca_jid(ca_pem: &str) -> Result<String, TransportError> {
+    let cert = parse_certs(ca_pem)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| TransportError::Tls("CA PEM contains no certificate".into()))?;
+    crate::spki_pin::verify_ca_self_signed(&cert)?;
+    let spki = spl_core::ca::extract_spki_der(cert.as_ref())
+        .map_err(|_| TransportError::Crypto("CA certificate SPKI is malformed".into()))?;
+    spl_core::relay_window::jid_from_spki(&spki).map_err(|error| {
+        let message = match error {
+            spl_core::relay_window::JidError::NotP256 => "CA certificate SPKI is not P-256",
+            spl_core::relay_window::JidError::InvalidPoint => {
+                "CA certificate SPKI contains an invalid P-256 public point"
+            }
+            spl_core::relay_window::JidError::MalformedSpki => "CA certificate SPKI is malformed",
+        };
+        TransportError::Crypto(message.into())
+    })
+}
+
+/// Compute `sha256:<hex>` fingerprints for every certificate in `pem_chain`.
+///
+/// # Errors
+///
+/// Returns a TLS error when `pem_chain` is empty or any PEM block is invalid.
+pub fn cert_chain_fingerprints(pem_chain: &[String]) -> Result<Vec<String>, TransportError> {
+    let mut fingerprints = Vec::new();
+    for pem in pem_chain {
+        let certs = parse_certs(pem)?;
+        if certs.is_empty() {
+            return Err(TransportError::Tls(
+                "certificate chain entry contains no certificate".into(),
+            ));
+        }
+        for cert in certs {
+            fingerprints.push(format!(
+                "sha256:{}",
+                spl_core::ca::sha256_hex(cert.as_ref())
+            ));
+        }
+    }
+    if fingerprints.is_empty() {
+        return Err(TransportError::Tls("certificate chain is empty".into()));
+    }
+    Ok(fingerprints)
+}
+
+/// Verify whether the public key inside `cert_pem` matches the private key in
+/// `key_pem`.
+///
+/// # Errors
+///
+/// Returns a TLS or crypto error when either PEM input is malformed.
+pub fn verify_cert_key_binding(cert_pem: &str, key_pem: &str) -> Result<bool, TransportError> {
+    let cert = parse_certs(cert_pem)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| TransportError::Tls("certificate PEM contains no certificate".into()))?;
+    let cert_spki = spl_core::ca::extract_spki_der(cert.as_ref())
+        .map_err(|_| TransportError::Crypto("certificate SPKI is malformed".into()))?;
+    let key_pair = crate::credential::ZeroizingKeyPair(
+        rcgen::KeyPair::from_pem(key_pem)
+            .map_err(|e| TransportError::Tls(format!("bad private key PEM: {e}")))?,
+    );
+    Ok(cert_spki == key_pair.0.public_key_der())
+}
+
 /// Parse a PKCS#8 (or other) private key PEM into a rustls key.
 ///
 /// # Errors

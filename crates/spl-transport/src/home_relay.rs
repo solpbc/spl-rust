@@ -871,6 +871,7 @@ async fn pipe_stream(stream: HomeStream, port: u16) -> Result<(), RelayTunnelFai
         let _ = stream.reset(ResetReason::InternalError);
         return Err(RelayTunnelFailure::LocalPrivateListenerUnreachable);
     };
+    crate::socket_util::configure_tcp_stream(&socket);
     pump_stream(stream, &mut socket).await
 }
 

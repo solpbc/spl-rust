@@ -5,9 +5,12 @@
 //!
 //! Persistence, secret protection, and platform keystores belong to consumers.
 
+use std::fmt;
+
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use serde::{Deserialize, Serialize};
 use spl_core::pairlink::Endpoint;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::TransportError;
 
@@ -63,10 +66,61 @@ pub struct Credential {
     pub device_token_expires_at: Option<i64>,
 }
 
+impl Credential {
+    /// Wipe secret fields held in memory (`client_key_pem`, `device_token`, and
+    /// `home_attestation`).
+    pub fn zeroize(&mut self) {
+        self.client_key_pem.zeroize();
+        if let Some(mut token) = self.device_token.take() {
+            token.zeroize();
+        }
+        if let Some(mut attestation) = self.home_attestation.take() {
+            attestation.zeroize();
+        }
+    }
+}
+
+pub(crate) struct ZeroizingKeyPair(pub(crate) KeyPair);
+
+impl Drop for ZeroizingKeyPair {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Generated P-256 device keypair and certificate signing request.
+///
+/// The private key is held in [`Zeroizing`] and redacted in [`fmt::Debug`].
+pub struct GeneratedCsr {
+    /// PEM-encoded PKCS#8 P-256 private key.
+    pub key_pem: Zeroizing<String>,
+    /// PEM-encoded PKCS#10 certificate signing request.
+    pub csr_pem: String,
+    /// DER-encoded `SubjectPublicKeyInfo` matching `key_pem`.
+    pub public_key_spki_der: Vec<u8>,
+}
+
+impl fmt::Debug for GeneratedCsr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GeneratedCsr")
+            .field("key_pem", &"<redacted>")
+            .field("csr_pem_len", &self.csr_pem.len())
+            .field("public_key_spki_der_len", &self.public_key_spki_der.len())
+            .finish()
+    }
+}
+
 pub(crate) struct GeneratedKey {
     pub(crate) key_pem: String,
     pub(crate) csr_pem: String,
     pub(crate) public_key_spki_der: Vec<u8>,
+}
+
+impl Drop for GeneratedKey {
+    fn drop(&mut self) {
+        self.key_pem.zeroize();
+    }
 }
 
 pub(crate) fn endpoint_addrs_from_local_endpoints(
@@ -96,26 +150,43 @@ pub(crate) fn endpoint_addrs_from_local_endpoints(
         .collect()
 }
 
+/// Generate a fresh P-256 keypair and PKCS#10 CSR whose subject CN is a
+/// UTF-8-safe prefix of `device_label`.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Crypto`] when key generation or CSR serialization fails.
+pub fn generate_p256_csr(device_label: &str) -> Result<GeneratedCsr, TransportError> {
+    let generated = generate_csr(device_label)?;
+    Ok(GeneratedCsr {
+        key_pem: Zeroizing::new(generated.key_pem.clone()),
+        csr_pem: generated.csr_pem.clone(),
+        public_key_spki_der: generated.public_key_spki_der.clone(),
+    })
+}
+
 /// Generate a device key and CSR whose subject CN is a UTF-8-safe prefix of
 /// `device_label`; the full label remains separate pairing-request data.
 pub(crate) fn generate_csr(device_label: &str) -> Result<GeneratedKey, TransportError> {
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-        .map_err(|error| TransportError::Crypto(format!("keygen: {error}")))?;
+    let key_pair = ZeroizingKeyPair(
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|error| TransportError::Crypto(format!("keygen: {error}")))?,
+    );
     let mut params = CertificateParams::new(Vec::<String>::new())
         .map_err(|error| TransportError::Crypto(format!("csr params: {error}")))?;
     params
         .distinguished_name
         .push(DnType::CommonName, truncate_cn_label(device_label));
     let csr = params
-        .serialize_request(&key_pair)
+        .serialize_request(&key_pair.0)
         .map_err(|error| TransportError::Crypto(format!("csr serialize: {error}")))?;
     let csr_pem = csr
         .pem()
         .map_err(|error| TransportError::Crypto(format!("csr pem: {error}")))?;
     Ok(GeneratedKey {
-        key_pem: key_pair.serialize_pem(),
+        key_pem: key_pair.0.serialize_pem(),
         csr_pem,
-        public_key_spki_der: key_pair.public_key_der(),
+        public_key_spki_der: key_pair.0.public_key_der(),
     })
 }
 

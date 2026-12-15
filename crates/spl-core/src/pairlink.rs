@@ -187,7 +187,150 @@ fn normalize_port(raw: u16) -> u16 {
     if raw == 0 { DEFAULT_DIRECT_PORT } else { raw }
 }
 
-/// Parse a full pair-link URL (or a bare fragment).
+/// Admission mode for pair-link parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairLinkAdmission {
+    /// Legacy permissive parsing matching existing desktop consumers:
+    /// tolerates trailing bytes on direct v04/v05 forms, always normalizes
+    /// port `0` to [`DEFAULT_DIRECT_PORT`], and accepts any UTF-8 custom relay
+    /// origin in v06.
+    LegacyPermissive,
+    /// Strict native admission for Apple and Android entry points:
+    /// requires exact lengths on v04 (40 bytes) and v05 (`37 + 4*count` bytes),
+    /// rejects non-HTTPS or non-bare custom relay origins in v06 pre-dial,
+    /// and controls whether port `0` is normalized to [`DEFAULT_DIRECT_PORT`].
+    StrictNative {
+        /// When `true`, port `0` maps to [`DEFAULT_DIRECT_PORT`]; when `false`,
+        /// raw port `0` is preserved in [`Endpoint::port`].
+        normalize_zero_port: bool,
+    },
+}
+
+/// Detailed pair-link parse result preserving whether a v06 link carried an
+/// explicit custom relay origin or the well-known selector (`0x00`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPairLinkDetail {
+    /// Parsed direct or relay pair-link.
+    pub link: ParsedPairLink,
+    /// For v06 relay links, `Some(origin)` when the link carried a custom
+    /// relay origin (selector != `0x00`), or `None` when selector `0x00`
+    /// selected the well-known default relay origin. Always `None` for direct links.
+    pub custom_relay_origin: Option<String>,
+}
+
+/// Validate and canonicalize a strict bare HTTPS relay origin.
+///
+/// Enforces ASCII case-insensitive `https://` scheme, rejects userinfo, any
+/// path or trailing `/`, query, fragment, control or whitespace characters,
+/// backslashes, port `0`, invalid ports, and malformed hosts. Returns the
+/// canonicalized `https://<lowercased-host>[:port]` origin with default port
+/// `443` normalized.
+///
+/// # Errors
+///
+/// Returns [`PairLinkError::BadRelayOrigin`] when the origin is not a valid bare
+/// HTTPS origin.
+pub fn canonicalize_strict_https_origin(raw: &str) -> Result<String, PairLinkError> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c <= ' ' || c == '\x7f' || c.is_control() || c == '\\')
+    {
+        return Err(PairLinkError::BadRelayOrigin);
+    }
+    if !raw
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        return Err(PairLinkError::BadRelayOrigin);
+    }
+    let rest = &raw[8..];
+    let authority = rest;
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.ends_with(':')
+    {
+        return Err(PairLinkError::BadRelayOrigin);
+    }
+
+    let (canonical_host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return Err(PairLinkError::BadRelayOrigin);
+        };
+        let host_raw = &after_open[..close];
+        if host_raw.contains('%') || host_raw.parse::<core::net::Ipv6Addr>().is_err() {
+            return Err(PairLinkError::BadRelayOrigin);
+        }
+        let tail = &after_open[close + 1..];
+        let port = if let Some(port_str) = tail.strip_prefix(':') {
+            parse_strict_port(port_str)?
+        } else if tail.is_empty() {
+            443
+        } else {
+            return Err(PairLinkError::BadRelayOrigin);
+        };
+        (format!("[{}]", host_raw.to_ascii_lowercase()), port)
+    } else {
+        let (host_raw, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, parse_strict_port(p)?),
+            _ => (authority, 443),
+        };
+        if host_raw.is_empty()
+            || host_raw.contains(':')
+            || host_raw.contains('[')
+            || host_raw.contains(']')
+            || host_raw.contains('%')
+            || host_raw.bytes().all(|b| b.is_ascii_digit())
+            || !is_valid_host_token(host_raw)
+        {
+            return Err(PairLinkError::BadRelayOrigin);
+        }
+        (host_raw.to_ascii_lowercase(), port)
+    };
+
+    if port == 443 {
+        Ok(format!("https://{canonical_host}"))
+    } else {
+        Ok(format!("https://{canonical_host}:{port}"))
+    }
+}
+
+fn parse_strict_port(port_str: &str) -> Result<u16, PairLinkError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PairLinkError::BadRelayOrigin);
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| PairLinkError::BadRelayOrigin)?;
+    if port == 0 {
+        Err(PairLinkError::BadRelayOrigin)
+    } else {
+        Ok(port)
+    }
+}
+
+fn is_valid_host_token(host: &str) -> bool {
+    if host.parse::<core::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Parse a full pair-link URL (or a bare fragment) using legacy permissive admission.
 ///
 /// # Errors
 ///
@@ -195,6 +338,37 @@ fn normalize_port(raw: u16) -> u16 {
 /// or binary form is malformed, or direct-address admission rejects a
 /// candidate.
 pub fn parse(link: &str) -> Result<ParsedPairLink, PairLinkError> {
+    parse_with_admission(link, PairLinkAdmission::LegacyPermissive)
+}
+
+/// Parse a full pair-link URL (or a bare fragment) under the selected [`PairLinkAdmission`].
+///
+/// # Errors
+///
+/// Returns [`PairLinkError`] when the fragment is missing, its Crockford text
+/// or binary form violates the selected admission policy, or direct-address
+/// admission rejects a candidate.
+pub fn parse_with_admission(
+    link: &str,
+    admission: PairLinkAdmission,
+) -> Result<ParsedPairLink, PairLinkError> {
+    parse_with_admission_detail(link, admission, None).map(|detail| detail.link)
+}
+
+/// Parse a full pair-link URL (or a bare fragment) under the selected
+/// [`PairLinkAdmission`], retaining whether a v06 link specified a custom relay
+/// origin and optionally overriding the default origin for selector `0x00`.
+///
+/// # Errors
+///
+/// Returns [`PairLinkError`] when the fragment is missing, its Crockford text
+/// or binary form violates the selected admission policy, or direct-address
+/// admission rejects a candidate.
+pub fn parse_with_admission_detail(
+    link: &str,
+    admission: PairLinkAdmission,
+    default_relay_origin: Option<&str>,
+) -> Result<ParsedPairLinkDetail, PairLinkError> {
     let fragment = match link.split_once('#') {
         Some((_, frag)) => frag,
         // Allow callers to pass a bare fragment too.
@@ -202,10 +376,10 @@ pub fn parse(link: &str) -> Result<ParsedPairLink, PairLinkError> {
         None => return Err(PairLinkError::MissingFragment),
     };
     let blob = crockford::decode(fragment)?;
-    parse_blob(&blob)
+    parse_blob_with_admission_detail(&blob, admission, default_relay_origin)
 }
 
-/// Parse the decoded binary blob.
+/// Parse the decoded binary blob using legacy permissive admission.
 ///
 /// # Errors
 ///
@@ -213,14 +387,55 @@ pub fn parse(link: &str) -> Result<ParsedPairLink, PairLinkError> {
 /// the selected form is structurally malformed, or a direct candidate is not
 /// admitted by policy.
 pub fn parse_blob(blob: &[u8]) -> Result<ParsedPairLink, PairLinkError> {
+    parse_blob_with_admission(blob, PairLinkAdmission::LegacyPermissive)
+}
+
+/// Parse the decoded binary blob under the selected [`PairLinkAdmission`].
+///
+/// # Errors
+///
+/// Returns [`PairLinkError`] when the version or field tags are unsupported,
+/// the selected form violates the selected admission policy, or a direct
+/// candidate is not admitted by policy.
+pub fn parse_blob_with_admission(
+    blob: &[u8],
+    admission: PairLinkAdmission,
+) -> Result<ParsedPairLink, PairLinkError> {
+    parse_blob_with_admission_detail(blob, admission, None).map(|detail| detail.link)
+}
+
+/// Parse the decoded binary blob under the selected [`PairLinkAdmission`],
+/// retaining custom-vs-default relay origin provenance.
+///
+/// # Errors
+///
+/// Returns [`PairLinkError`] when the version or field tags are unsupported,
+/// the selected form violates the selected admission policy, or a direct
+/// candidate is not admitted by policy.
+pub fn parse_blob_with_admission_detail(
+    blob: &[u8],
+    admission: PairLinkAdmission,
+    default_relay_origin: Option<&str>,
+) -> Result<ParsedPairLinkDetail, PairLinkError> {
     let version = *blob.first().ok_or(PairLinkError::Truncated {
         expected: 1,
         got: 0,
     })?;
     match version {
-        0x04 => parse_v04(blob).map(ParsedPairLink::Direct),
-        0x05 => parse_v05(blob).map(ParsedPairLink::Direct),
-        0x06 => parse_v06(blob).map(ParsedPairLink::Relay),
+        0x04 => parse_v04(blob, admission).map(|direct| ParsedPairLinkDetail {
+            link: ParsedPairLink::Direct(direct),
+            custom_relay_origin: None,
+        }),
+        0x05 => parse_v05(blob, admission).map(|direct| ParsedPairLinkDetail {
+            link: ParsedPairLink::Direct(direct),
+            custom_relay_origin: None,
+        }),
+        0x06 => parse_v06(blob, admission, default_relay_origin).map(|(relay, custom)| {
+            ParsedPairLinkDetail {
+                link: ParsedPairLink::Relay(relay),
+                custom_relay_origin: custom,
+            }
+        }),
         other => Err(PairLinkError::UnsupportedVersion(other)),
     }
 }
@@ -256,7 +471,11 @@ fn require_exact(blob: &[u8], expected: usize) -> Result<(), PairLinkError> {
     clippy::expect_used,
     reason = "the preceding exact base-length check guarantees the eight-byte slice"
 )]
-fn parse_v06(blob: &[u8]) -> Result<RelayPairLink, PairLinkError> {
+fn parse_v06(
+    blob: &[u8],
+    admission: PairLinkAdmission,
+    default_relay_origin: Option<&str>,
+) -> Result<(RelayPairLink, Option<String>), PairLinkError> {
     require(blob, RELAY_WINDOW_BASE_LEN)?;
     let ca_fp_tag = blob[9];
     if ca_fp_tag != RELAY_CA_FP_TAG_SPKI_SHA256 {
@@ -264,32 +483,60 @@ fn parse_v06(blob: &[u8]) -> Result<RelayPairLink, PairLinkError> {
     }
 
     let selector = blob[26] as usize;
-    let relay_origin = if selector == 0 {
+    let (relay_origin, custom_relay_origin) = if selector == 0 {
         require_exact(blob, RELAY_WINDOW_BASE_LEN)?;
-        DEFAULT_RELAY_ORIGIN.to_string()
+        let origin = match (default_relay_origin, admission) {
+            (Some(custom_default), PairLinkAdmission::StrictNative { .. }) => {
+                canonicalize_strict_https_origin(custom_default)?
+            }
+            (Some(custom_default), PairLinkAdmission::LegacyPermissive) => {
+                custom_default.to_string()
+            }
+            (None, _) => DEFAULT_RELAY_ORIGIN.to_string(),
+        };
+        (origin, None)
     } else {
         let expected = RELAY_WINDOW_BASE_LEN + selector;
         require_exact(blob, expected)?;
-        std::str::from_utf8(&blob[RELAY_WINDOW_BASE_LEN..expected])
-            .map_err(|_| PairLinkError::BadRelayOrigin)?
-            .to_string()
+        let raw_origin = std::str::from_utf8(&blob[RELAY_WINDOW_BASE_LEN..expected])
+            .map_err(|_| PairLinkError::BadRelayOrigin)?;
+        let origin = match admission {
+            PairLinkAdmission::LegacyPermissive => raw_origin.to_string(),
+            PairLinkAdmission::StrictNative { .. } => canonicalize_strict_https_origin(raw_origin)?,
+        };
+        (origin.clone(), Some(origin))
     };
 
-    Ok(RelayPairLink {
-        s: blob[1..9].try_into().expect("slice length is fixed"),
-        ca_fp_spki: blob[10..26].to_vec(),
-        relay_origin,
-    })
+    Ok((
+        RelayPairLink {
+            s: blob[1..9].try_into().expect("slice length is fixed"),
+            ca_fp_spki: blob[10..26].to_vec(),
+            relay_origin,
+        },
+        custom_relay_origin,
+    ))
 }
 
-fn parse_v04(blob: &[u8]) -> Result<PairLink, PairLinkError> {
+fn parse_v04(blob: &[u8], admission: PairLinkAdmission) -> Result<PairLink, PairLinkError> {
     const TOTAL: usize = 40;
-    require(blob, TOTAL)?;
+    match admission {
+        PairLinkAdmission::LegacyPermissive => require(blob, TOTAL)?,
+        PairLinkAdmission::StrictNative { .. } => require_exact(blob, TOTAL)?,
+    }
     if blob[1] != ADDR_TYPE_IPV4 {
         return Err(PairLinkError::UnsupportedAddressType(blob[1]));
     }
     let octets = [blob[2], blob[3], blob[4], blob[5]];
-    let port = normalize_port(u16::from_be_bytes([blob[6], blob[7]]));
+    let raw_port = u16::from_be_bytes([blob[6], blob[7]]);
+    let port = match admission {
+        PairLinkAdmission::LegacyPermissive
+        | PairLinkAdmission::StrictNative {
+            normalize_zero_port: true,
+        } => normalize_port(raw_port),
+        PairLinkAdmission::StrictNative {
+            normalize_zero_port: false,
+        } => raw_port,
+    };
     let nonce = &blob[8..8 + NONCE_LEN];
     let ca_fp = &blob[24..24 + CA_FP_LEN];
 
@@ -308,7 +555,7 @@ fn parse_v04(blob: &[u8]) -> Result<PairLink, PairLinkError> {
     })
 }
 
-fn parse_v05(blob: &[u8]) -> Result<PairLink, PairLinkError> {
+fn parse_v05(blob: &[u8], admission: PairLinkAdmission) -> Result<PairLink, PairLinkError> {
     require(blob, 3)?;
     if blob[1] != ADDR_TYPE_IPV4 {
         return Err(PairLinkError::UnsupportedAddressType(blob[1]));
@@ -319,12 +566,24 @@ fn parse_v05(blob: &[u8]) -> Result<PairLink, PairLinkError> {
     }
     let count = raw_count as usize;
     require(blob, 5)?;
-    let port = normalize_port(u16::from_be_bytes([blob[3], blob[4]]));
+    let raw_port = u16::from_be_bytes([blob[3], blob[4]]);
+    let port = match admission {
+        PairLinkAdmission::LegacyPermissive
+        | PairLinkAdmission::StrictNative {
+            normalize_zero_port: true,
+        } => normalize_port(raw_port),
+        PairLinkAdmission::StrictNative {
+            normalize_zero_port: false,
+        } => raw_port,
+    };
     let addrs_start = 5;
     let addrs_end = addrs_start + 4 * count;
     let nonce_end = addrs_end + NONCE_LEN;
     let total = nonce_end + CA_FP_LEN;
-    require(blob, total)?;
+    match admission {
+        PairLinkAdmission::LegacyPermissive => require(blob, total)?,
+        PairLinkAdmission::StrictNative { .. } => require_exact(blob, total)?,
+    }
 
     for i in 0..count {
         let offset = addrs_start + 4 * i;
@@ -909,5 +1168,154 @@ mod tests {
             parse_blob(&blob).unwrap_err(),
             PairLinkError::BadRelayOrigin
         );
+    }
+
+    #[test]
+    fn strict_native_enforces_exact_v04_and_v05_lengths_and_port_zero_policy() {
+        let mut v04_extra = build_v04([10, 0, 0, 5], 0);
+        v04_extra.push(0xff);
+        assert!(parse_blob(&v04_extra).is_ok());
+        assert_eq!(
+            parse_blob_with_admission(
+                &v04_extra,
+                PairLinkAdmission::StrictNative {
+                    normalize_zero_port: false,
+                },
+            )
+            .unwrap_err(),
+            PairLinkError::LengthMismatch {
+                expected: 40,
+                got: 41,
+            }
+        );
+
+        let v04_zero = build_v04([10, 0, 0, 5], 0);
+        let retained = direct(
+            parse_blob_with_admission(
+                &v04_zero,
+                PairLinkAdmission::StrictNative {
+                    normalize_zero_port: false,
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(retained.candidates[0].port, 0);
+        let normalized = direct(
+            parse_blob_with_admission(
+                &v04_zero,
+                PairLinkAdmission::StrictNative {
+                    normalize_zero_port: true,
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(normalized.candidates[0].port, DEFAULT_DIRECT_PORT);
+
+        let mut v05_extra = build_v05(&[[10, 0, 0, 1], [192, 168, 1, 2]], 0);
+        v05_extra.push(0xaa);
+        assert!(parse_blob(&v05_extra).is_ok());
+        assert_eq!(
+            parse_blob_with_admission(
+                &v05_extra,
+                PairLinkAdmission::StrictNative {
+                    normalize_zero_port: true,
+                },
+            )
+            .unwrap_err(),
+            PairLinkError::LengthMismatch {
+                expected: 45,
+                got: 46,
+            }
+        );
+
+        let v05_zero = build_v05(&[[10, 0, 0, 1]], 0);
+        let v05_retained = direct(
+            parse_blob_with_admission(
+                &v05_zero,
+                PairLinkAdmission::StrictNative {
+                    normalize_zero_port: false,
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(v05_retained.candidates[0].port, 0);
+    }
+
+    #[test]
+    fn strict_native_rejects_non_https_and_malformed_v06_origins_and_preserves_provenance() {
+        let strict = PairLinkAdmission::StrictNative {
+            normalize_zero_port: true,
+        };
+        for bad in [
+            "http://relay.example",
+            "ws://relay.example",
+            "wss://relay.example",
+            "https://relay.example/",
+            "https://relay.example/path",
+            "https://relay.example?q=1",
+            "https://relay.example#frag",
+            "https://user@relay.example",
+            "https://",
+            "https://relay.example:0",
+            "https://relay.example:99999",
+            "https://[::1]:0",
+            "https://[fe80::1%eth0]",
+            "https://relay.example:abc",
+        ] {
+            let blob = build_v06(Some(bad), RELAY_CA_FP_TAG_SPKI_SHA256);
+            assert_eq!(
+                parse_blob_with_admission(&blob, strict).unwrap_err(),
+                PairLinkError::BadRelayOrigin,
+                "bad origin should be rejected: {bad:?}"
+            );
+        }
+
+        let upper = build_v06(
+            Some("HTTPS://Relay.Example:8443"),
+            RELAY_CA_FP_TAG_SPKI_SHA256,
+        );
+        let detail = parse_blob_with_admission_detail(&upper, strict, None).unwrap();
+        assert_eq!(
+            detail.custom_relay_origin.as_deref(),
+            Some("https://relay.example:8443")
+        );
+        assert_eq!(
+            relay(detail.link).relay_origin,
+            "https://relay.example:8443"
+        );
+
+        let well_known = build_v06(None, RELAY_CA_FP_TAG_SPKI_SHA256);
+        let wk_detail = parse_blob_with_admission_detail(&well_known, strict, None).unwrap();
+        assert_eq!(wk_detail.custom_relay_origin, None);
+        assert_eq!(relay(wk_detail.link).relay_origin, DEFAULT_RELAY_ORIGIN);
+
+        let override_detail = parse_blob_with_admission_detail(
+            &well_known,
+            strict,
+            Some("HTTPS://Custom.Relay.Example"),
+        )
+        .unwrap();
+        assert_eq!(override_detail.custom_relay_origin, None);
+        assert_eq!(
+            relay(override_detail.link).relay_origin,
+            "https://custom.relay.example"
+        );
+        assert_eq!(
+            parse_blob_with_admission_detail(&well_known, strict, Some("http://insecure.example"))
+                .unwrap_err(),
+            PairLinkError::BadRelayOrigin
+        );
+        for multibyte in [
+            "€€€",
+            "€€€€",
+            "https€://relay.example",
+            "http€://relay.example",
+        ] {
+            assert_eq!(
+                canonicalize_strict_https_origin(multibyte).unwrap_err(),
+                PairLinkError::BadRelayOrigin,
+                "multibyte UTF-8 input {multibyte:?} must reject without panicking"
+            );
+        }
     }
 }

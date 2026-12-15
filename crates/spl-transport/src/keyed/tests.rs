@@ -87,6 +87,29 @@ async fn call(stream: DuplexStream, limit: Duration) -> Result<HttpResponse, Fai
     .await
 }
 
+async fn confirming<F: Future<Output = bool>>(
+    stream: DuplexStream,
+    deadline: Instant,
+    confirm: impl FnOnce([u8; 16]) -> F,
+) -> Result<HttpResponse, Failure> {
+    request_after_admission(
+        stream,
+        Generation {
+            id: ID,
+            device: &DEV,
+        },
+        Request {
+            method: "GET",
+            path: "/who",
+            headers: &[],
+            body: &[],
+        },
+        deadline,
+        confirm,
+    )
+    .await
+}
+
 async fn receive(stream: DuplexStream) -> (TlsStream<DuplexStream>, Auth) {
     receive_kind(stream, ProofKind::Traffic).await
 }
@@ -141,7 +164,11 @@ async fn no_http_on_failed_admission() {
     let tomb = Tombstone::derive(&DEV, &[0; 32]).unwrap();
     for status in [0, 1, 2, 3, 4] {
         let (a, b) = duplex(65536);
-        let client = tokio::spawn(call(a, LIMIT));
+        let client = tokio::spawn(confirming(
+            a,
+            Instant::now() + LIMIT,
+            |_| -> std::future::Ready<bool> { panic!("no traffic approval") },
+        ));
         let (mut tls, auth) = receive(b).await;
         let Ok(Verified::Revoked(mut wire)) = auth.verify(Lookup::Retired(ID, &tomb)) else {
             panic!()
@@ -167,13 +194,15 @@ async fn no_http_on_failed_admission() {
 async fn deadline_and_cancellation_close_before_open() {
     for cancel in [true, false] {
         let (a, b) = duplex(65536);
-        let client = tokio::spawn(call(
+        let client = tokio::spawn(confirming(
             a,
-            if cancel {
-                LIMIT
-            } else {
-                Duration::from_secs(1)
-            },
+            Instant::now()
+                + if cancel {
+                    LIMIT
+                } else {
+                    Duration::from_secs(1)
+                },
+            |_| -> std::future::Ready<bool> { panic!("partial verdict") },
         ));
         let (mut tls, auth) = receive(b).await;
         let reply = approve(auth);
@@ -184,7 +213,7 @@ async fn deadline_and_cancellation_close_before_open() {
         }
         closed(&mut tls).await;
         if cancel {
-            assert!(client.await.is_err());
+            assert!(client.await.is_err_and(|error| error.is_cancelled()));
         } else {
             assert!(matches!(client.await.unwrap(), Err(Failure::Unavailable)));
         }
@@ -246,6 +275,102 @@ async fn verified_request_preserves_read_ahead_and_never_replays() {
         } else {
             assert!(res.is_ok_and(|r| r.status == 200 && r.body == b"ok"));
         }
+    }
+}
+
+fn assert_deadline(deadline: Instant) {
+    // Paused Tokio time advances in timer ticks.
+    assert!((deadline..=deadline + Duration::from_millis(2)).contains(&Instant::now()));
+}
+
+// proto/spl2.md, Pairing transcript. Confirmation follows the fresh
+// traffic proof and precedes mux, independently of the HTTP response.
+#[tokio::test]
+async fn confirmation_overrunning_in_one_poll_cannot_write() {
+    let (a, b) = duplex(65536);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let client = tokio::spawn(confirming(a, deadline, move |id| async move {
+        entered.send(id).unwrap();
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        true
+    }));
+    let (mut tls, auth) = receive(b).await;
+    tls.write_all(&approve(auth)).await.unwrap();
+    tls.flush().await.unwrap();
+    assert!(started.await.unwrap().eq(&ID));
+    closed(&mut tls).await;
+    assert!(matches!(client.await.unwrap(), Err(Failure::Unavailable)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmation_precedes_http_and_survives_a_lost_response() {
+    use tokio::sync::oneshot;
+    for end in ["lost", "timeout", "refuse", "cancel", "pending"] {
+        let (a, b) = duplex(65536);
+        let (entered, started) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let deadline = Instant::now() + LIMIT;
+        let client = tokio::spawn(confirming(a, deadline, move |id| async move {
+            entered.send(id).unwrap();
+            wait.await.unwrap()
+        }));
+        let (mut tls, auth) = receive(b).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tls.write_all(&approve(auth)).await.unwrap();
+        tls.flush().await.unwrap();
+        assert!(started.await.unwrap().eq(&ID));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), tls.read_u8())
+                .await
+                .is_err()
+        );
+        if end == "cancel" {
+            client.abort();
+            closed(&mut tls).await;
+            assert!(client.await.is_err_and(|error| error.is_cancelled()));
+            continue;
+        }
+        if end != "pending" {
+            release.send(end != "refuse").unwrap();
+        }
+        if matches!(end, "pending" | "refuse") {
+            closed(&mut tls).await;
+            if end == "pending" {
+                assert_deadline(deadline);
+            }
+            assert!(matches!(client.await.unwrap(), Err(Failure::Unavailable)));
+            continue;
+        }
+        let mut decoder = FrameDecoder::new();
+        let mut buf = [0; 1024];
+        let mut opened = false;
+        loop {
+            let n = tokio::time::timeout(LIMIT, tls.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            decoder.feed(&buf[..n]);
+            let mut end_request = false;
+            for frame in decoder.drain().unwrap() {
+                if frame.flags & FLAG_OPEN != 0 {
+                    assert!(!opened && frame.payload.starts_with(b"GET /who HTTP/1.1"));
+                    opened = true;
+                }
+                end_request |= frame.flags & FLAG_CLOSE != 0;
+            }
+            if end_request {
+                break;
+            }
+        }
+        assert!(opened);
+        if end == "timeout" {
+            closed(&mut tls).await;
+            assert_deadline(deadline);
+        }
+        drop(tls);
+        assert!(matches!(client.await.unwrap(), Err(Failure::Uncertain)));
     }
 }
 

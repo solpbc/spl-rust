@@ -310,7 +310,7 @@ fn parse(w: &[u8]) -> Option<J> {
                 return None;
             }
             let mut ips = vec![];
-            for ip in w[5..end].chunks_exact(4) {
+            for ip in w[5..end].as_chunks::<4>().0 {
                 if ip[0] == 0 || ip[0] >= 224 {
                     return None;
                 }

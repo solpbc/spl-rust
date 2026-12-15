@@ -223,7 +223,9 @@ fn hex_decode(value: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digits = std::str::from_utf8(pair)?;
             Ok(u8::from_str_radix(digits, 16)?)

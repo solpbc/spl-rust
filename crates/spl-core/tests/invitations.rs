@@ -205,6 +205,20 @@ fn exact_envelope_and_selector() {
             "b".repeat(n - 8 - 186)
         );
         assert!(canonical_origin(&origin));
+        let jid = hex::decode(JID.replace('-', ""))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let host = origin.strip_prefix("https://").unwrap();
+        let wire = bundle(
+            &origin,
+            HEADER,
+            &CLAIMS.replace("link.solstone.app", host),
+            "",
+        );
+        let token = std::str::from_utf8(&wire[5 + n..wire.len() - 8]).unwrap();
+        let access = pairlink::v2::RelayBundle::new(&origin, jid, token, 40, 30);
+        assert_eq!(access.is_some(), n == 255);
         let route = Route::Relay(origin);
         let link = encode(&route, [1; 16], &[2; 32]);
         if n == 255 {
@@ -330,4 +344,69 @@ fn supplied_access_requires_the_selected_origin_identity_and_freshness() {
     ] {
         reject(&bundle(origin, HEADER, &CLAIMS.replace(from, to), ""));
     }
+}
+
+// SPL/2 Pairing transcript, relay_bundle inside PAIR_HOME.
+#[test]
+fn home_bundle_matches_the_independent_client_fixture_and_current_destination() {
+    use pairlink::v2::{Access, RelayBundle};
+    let jid: [u8; 16] = hex::decode(JID.replace('-', ""))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    for (origin, host) in [
+        (DEFAULT_RELAY_ORIGIN, "link.solstone.app"),
+        ("https://relay.example:7443", "relay.example"),
+    ] {
+        let expected = bundle(
+            origin,
+            HEADER,
+            &CLAIMS.replace("link.solstone.app", host),
+            "",
+        );
+        let token = std::str::from_utf8(&expected[5 + origin.len()..expected.len() - 8]).unwrap();
+        let make = |exp, now| RelayBundle::new(origin, jid, token, exp, now);
+        let access = make(40, 30).unwrap();
+        let wire = access.wire(origin, jid, 39).unwrap();
+        assert!(wire.eq(expected.as_slice()));
+        let route = Route::Relay(origin.to_owned());
+        assert!(Access::decode(wire, &route, JID, 39).is_some());
+        assert!(access.wire(origin, jid, 40).is_none());
+        assert!(
+            access
+                .wire(&format!("https://{host}:8443"), jid, 30)
+                .is_none()
+        );
+        let mut other = jid;
+        other[0] ^= 1;
+        assert!(access.wire(origin, other, 30).is_none());
+        assert!(RelayBundle::new(origin, other, token, 40, 30).is_none());
+        assert!(RelayBundle::new("https://other.example", jid, token, 40, 30).is_none());
+        assert!(make(39, 30).is_none());
+        assert!(make(40, 40).is_none());
+    }
+}
+
+#[test]
+fn home_bundle_checks_both_fields_and_the_whole_vector_before_copying() {
+    use pairlink::v2::RelayBundle;
+    let origin = DEFAULT_RELAY_ORIGIN;
+    let jid: [u8; 16] = hex::decode(JID.replace('-', ""))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let make = |padding| {
+        let padded = format!("{}{}", " ".repeat(padding), CLAIMS);
+        let expected = bundle(origin, HEADER, &padded, "");
+        let token = std::str::from_utf8(&expected[5 + origin.len()..expected.len() - 8]).unwrap();
+        (expected.len(), RelayBundle::new(origin, jid, token, 40, 30))
+    };
+    // Whitespace before a JSON object changes length without changing claims.
+    let limit = usize::from(u16::MAX);
+    let padding = (limit - make(0).0) * 3 / 4;
+    let (small, fitting) = make(padding - 2);
+    let (large, excess) = make(padding + 2);
+    assert!(small <= limit && fitting.is_some());
+    assert!(large > limit && excess.is_none());
+    assert!(RelayBundle::new(origin, jid, &"a".repeat(limit + 1), 40, 30).is_none());
 }

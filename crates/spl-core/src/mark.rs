@@ -16,6 +16,9 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use thiserror::Error;
 
+mod entry;
+pub use entry::MarkComparison;
+
 const ICON_COUNT: usize = 60;
 const COLOR_COUNT: usize = 16;
 const WORD_COUNT: usize = 7776;
@@ -396,7 +399,13 @@ mod tests {
         ) in cases
         {
             let jid = jid_from_spki(&decode_hex(spki)).unwrap();
-            let mark = mark_from_jid(&jid).unwrap().to_render_spec();
+            let derived = mark_from_jid(&jid).unwrap();
+            let answer = format!("{color1} {icon1} {rot1} {color2} {icon2} {rot2} {word1} {word2}");
+            assert_eq!(
+                derived.compare_entry(&answer).unwrap(),
+                MarkComparison::Match
+            );
+            let mark = derived.to_render_spec();
             assert_eq!(mark.icon1.name, icon1);
             assert_eq!(mark.icon2.name, icon2);
             assert_eq!(mark.icon1.color.name, color1);
@@ -410,9 +419,10 @@ mod tests {
     }
 
     fn decode_hex(value: &str) -> Vec<u8> {
-        value
-            .as_bytes()
-            .chunks_exact(2)
+        let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty(), "odd-length mark fixture");
+        pairs
+            .iter()
             .map(|pair| hex_byte(pair[0], pair[1]).unwrap())
             .collect()
     }

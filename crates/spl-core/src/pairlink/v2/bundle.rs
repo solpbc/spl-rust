@@ -122,3 +122,47 @@ impl Access {
         (origin == self.origin && self.expires > now).then_some(self.bearer.as_str())
     }
 }
+
+/// Opaque `PAIR_HOME` relay access, bound to the selected 08 origin and home.
+/// Only the relay can authenticate the token signature.
+pub struct RelayBundle {
+    wire: Zeroizing<Vec<u8>>,
+    origin: String,
+    jid: [u8; 16],
+    expires: u64,
+}
+
+impl RelayBundle {
+    /// Encode a device capability from the journal's current relay snapshot.
+    /// Supply the journal id derived from the committed signing identity.
+    pub fn new(origin: &str, jid: [u8; 16], token: &str, expires: u64, now: u64) -> Option<Self> {
+        let origin_size = u8::try_from(origin.len()).ok()?;
+        let token_size = u16::try_from(token.len()).ok()?;
+        let size = 13 + origin.len() + token.len();
+        if size > usize::from(u16::MAX) || jid[6] >> 4 != 8 || jid[8] >> 6 != 2 {
+            return None;
+        }
+
+        let mut wire = Zeroizing::new(Vec::with_capacity(size));
+        wire.extend([2, 0, origin_size]);
+        wire.extend(origin.as_bytes());
+        wire.extend(token_size.to_be_bytes());
+        wire.extend(token.as_bytes());
+        wire.extend(expires.to_be_bytes());
+        let route = Route::Relay(origin.to_owned());
+        let expected = crate::pairlink::uuid_string(&jid);
+        let access = Access::decode(&wire, &route, &expected, now)?;
+        Some(Self {
+            wire,
+            origin: access.origin,
+            jid,
+            expires,
+        })
+    }
+
+    /// Recheck the active relay origin, local journal and clock before use.
+    pub fn wire(&self, origin: &str, jid: [u8; 16], now: u64) -> Option<&[u8]> {
+        (origin == self.origin && self.jid == jid && now < self.expires)
+            .then_some(self.wire.as_slice())
+    }
+}

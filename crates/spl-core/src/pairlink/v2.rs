@@ -12,7 +12,7 @@ use std::{net::Ipv4Addr, sync::Arc};
 use zeroize::Zeroizing;
 
 mod bundle;
-pub use bundle::Access;
+pub use bundle::{Access, RelayBundle};
 
 const ENVELOPE: &str = "https://go.solstone.app/p#";
 
@@ -157,8 +157,7 @@ pub fn parse(input: &str) -> Option<Invitation> {
                 return None;
             }
             let mut addresses = Vec::with_capacity(usize::from(*count));
-            for bytes in tail[..size].chunks_exact(4) {
-                let ip = bytes.try_into().ok()?;
+            for &ip in tail[..size].as_chunks::<4>().0 {
                 if !is_allowed_direct_ipv4(&ip) {
                     return None;
                 }

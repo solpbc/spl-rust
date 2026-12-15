@@ -219,6 +219,33 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     req: Request<'_>,
     deadline: Instant,
 ) -> Result<HttpResponse, Failure> {
+    request_after_admission(stream, generation, req, deadline, |_| {
+        std::future::ready(true)
+    })
+    .await
+}
+
+/// For a locally approved generation awaiting its first traffic proof.
+/// After a verified traffic ok, confirm that exact generation durably
+/// before allowing any mux or HTTP bytes. Return false on a stale handle,
+/// uncertain storage or refusal. The original deadline still applies.
+///
+/// # Errors
+/// A failed confirmation closes the leg with [`Failure::Unavailable`].
+/// After callback invocation, reopen local state on cancellation or
+/// uncertainty. Once application writes start, cancellation cannot prove
+/// non-delivery. Losing an HTTP response never undoes confirmation.
+pub async fn request_after_admission<S, F>(
+    stream: S,
+    generation: Generation<'_>,
+    req: Request<'_>,
+    deadline: Instant,
+    confirm: impl FnOnce([u8; 16]) -> F,
+) -> Result<HttpResponse, Failure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = bool>,
+{
     let wrote = AtomicBool::new(false);
     let exchange = async {
         let (tls, _) = authenticate(
@@ -229,6 +256,9 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
             deadline,
         )
         .await?;
+        if !confirm(generation.id).await || Instant::now() >= deadline {
+            return Err(Failure::Unavailable);
+        }
         run_request_over_stream_with_options(
             tls,
             req.method,

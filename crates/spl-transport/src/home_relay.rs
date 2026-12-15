@@ -605,13 +605,16 @@ impl HomeRelayClient {
             }
         };
         self.inner.admission.release();
-        let mut connection = timeout(
+        let (mut connection, driver) = timeout(
             RELAY_HANDSHAKE_TIMEOUT,
-            HomeConnection::accept(io, self.inner.home.clone()),
+            HomeConnection::accept_with_driver(io, self.inner.home.clone()),
         )
         .await
         .map_err(|_| TunnelProcessingFailure::inner(RelayTunnelFailure::RelayTunnelUnreachable))?
         .map_err(|_| TunnelProcessingFailure::inner(RelayTunnelFailure::RelayTunnelUnreachable))?;
+        if !self.spawn_tunnel_task(driver) {
+            return Ok(());
+        }
         self.record_success();
         while let Ok(stream) = connection.accept_stream().await {
             let client = self.clone();
@@ -620,6 +623,7 @@ impl HomeRelayClient {
                     client.record_tunnel_failure(RelayTunnelPhase::LocalSocket, failure);
                 }
             }) {
+                let _ = connection.close();
                 break;
             }
         }
@@ -639,7 +643,10 @@ impl HomeRelayClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tunnel_tasks.tasks.retain(|task| !task.is_finished());
-        if tunnel_tasks.stopped || !self.inner.accepting_tunnels.load(Ordering::Acquire) {
+        if tunnel_tasks.stopping
+            || tunnel_tasks.stopped
+            || !self.inner.accepting_tunnels.load(Ordering::Acquire)
+        {
             return false;
         }
         tunnel_tasks.tasks.push(tokio::spawn(task));
@@ -1712,5 +1719,318 @@ mod tests {
             2,
             "a lower saturation observation must not overwrite a newer count"
         );
+    }
+
+    struct RelayWsBridge {
+        relay_origin: String,
+        ws_accepted_rx: tokio::sync::oneshot::Receiver<()>,
+        ws_closed_rx: tokio::sync::oneshot::Receiver<()>,
+        mobile_io: tokio::io::DuplexStream,
+        task: JoinHandle<()>,
+    }
+
+    async fn spawn_relay_ws_bridge() -> RelayWsBridge {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let relay_origin = format!("http://{}", listener.local_addr().unwrap());
+        let (ws_accepted_tx, ws_accepted_rx) = tokio::sync::oneshot::channel();
+        let (ws_closed_tx, ws_closed_rx) = tokio::sync::oneshot::channel();
+        let (relay_side, mobile_io) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws_accepted_tx.send(());
+            let (mut ws_write, mut ws_read) = ws.split();
+            let (mut from_mobile, mut to_mobile) = tokio::io::split(relay_side);
+            let mobile_to_ws = tokio::spawn(async move {
+                let mut buf = [0_u8; 16 * 1024];
+                loop {
+                    match from_mobile.read(&mut buf).await {
+                        Ok(0) | Err(_) => {
+                            let _ = ws_write.close().await;
+                            break;
+                        }
+                        Ok(count) => {
+                            if ws_write
+                                .send(Message::Binary(buf[..count].to_vec().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            while let Some(frame) = ws_read.next().await {
+                match frame {
+                    Ok(Message::Binary(bytes)) => {
+                        if to_mobile.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let _ = to_mobile.flush().await;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            drop(to_mobile);
+            let _ = ws_closed_tx.send(());
+            mobile_to_ws.abort();
+        });
+        RelayWsBridge {
+            relay_origin,
+            ws_accepted_rx,
+            ws_closed_rx,
+            mobile_io,
+            task,
+        }
+    }
+
+    fn test_client_with_fixture(
+        relay_origin: String,
+        fixture: &TlsFixture,
+        events: Arc<CapturedEvents>,
+    ) -> HomeRelayClient {
+        HomeRelayClient::new(HomeRelayClientConfig {
+            relay_origin,
+            service_token: ServiceToken::new("test-service-token".into()),
+            home_config: home_config(fixture),
+            app_port: 1,
+            dispatch_read_deadline: Duration::from_secs(5),
+            admission_ceiling: NonZeroUsize::new(2).unwrap(),
+            jitter: Arc::new(FixedJitter),
+            events,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "race test keeps stop hold, live mTLS accept_with_driver, and post-stop assertions together"
+    )]
+    async fn stop_racing_accept_with_driver_drops_driver_without_recording_success() {
+        struct BlockOnDrop {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Drop for BlockOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.entered.take() {
+                    let _ = sender.send(());
+                }
+                let _ = self.release.recv_timeout(Duration::from_secs(10));
+            }
+        }
+
+        let fixture = tls_fixture();
+        let bridge = spawn_relay_ws_bridge().await;
+        let events = Arc::new(CapturedEvents(Mutex::new(Vec::new())));
+        let client = test_client_with_fixture(bridge.relay_origin, &fixture, events.clone());
+
+        let (release, resume) = std::sync::mpsc::channel();
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        assert!(client.spawn_tunnel_task(async move {
+            let _block = BlockOnDrop {
+                entered: Some(drop_tx),
+                release: resume,
+            };
+            let _ = armed_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        tokio::time::timeout(Duration::from_secs(2), armed_rx)
+            .await
+            .expect("blocker task must start")
+            .unwrap();
+
+        let handle_task = tokio::spawn({
+            let client = client.clone();
+            async move { client.handle_tunnel("race-accept".into()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), bridge.ws_accepted_rx)
+            .await
+            .expect("handle_tunnel must connect to the relay tunnel websocket")
+            .unwrap();
+
+        let stop_task = tokio::spawn({
+            let client = client.clone();
+            async move { client.stop().await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), drop_rx)
+            .await
+            .expect("stop must enter stopping state before TLS handshake completes")
+            .unwrap();
+        {
+            let guard = client
+                .inner
+                .tunnel_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                guard.stopping && !guard.stopped,
+                "stop must remain held in stopping=true while accept_with_driver runs"
+            );
+        }
+
+        let client_config = crate::tls::mtls_config(
+            &sha256(fixture.ca.as_ref())[..16],
+            fixture.client_chain,
+            fixture.client_key,
+        )
+        .unwrap();
+        let mut mobile = tokio::time::timeout(
+            Duration::from_secs(2),
+            TlsConnector::from(Arc::new(client_config))
+                .connect(ServerName::try_from("spl.local").unwrap(), bridge.mobile_io),
+        )
+        .await
+        .expect("mobile mTLS handshake must complete against accept_with_driver")
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), handle_task)
+            .await
+            .expect("handle_tunnel must exit cleanly when spawn_tunnel_task refuses driver")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), bridge.ws_closed_rx)
+            .await
+            .expect("refused unstarted driver must drop and close the relay tunnel WS without mobile closing")
+            .unwrap();
+        let mut probe = [0_u8; 64];
+        let mobile_read = tokio::time::timeout(Duration::from_secs(2), mobile.read(&mut probe))
+            .await
+            .expect("mobile must observe tunnel teardown after refused driver drops");
+        assert!(
+            matches!(mobile_read, Ok(0) | Err(_)),
+            "mobile must see EOF or close error, got {mobile_read:?}"
+        );
+        assert!(
+            health_snapshots(&events)
+                .iter()
+                .all(|health| health.last_successful_tunnel_at_ms().is_none()),
+            "refusing driver registration must not record a successful tunnel"
+        );
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("stop must complete once blocker is released")
+            .unwrap();
+        assert!(
+            client
+                .inner
+                .tunnel_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tasks
+                .is_empty(),
+            "tunnel_tasks must remain empty after stop completes"
+        );
+        assert!(
+            health_snapshots(&events)
+                .iter()
+                .all(|health| health.last_successful_tunnel_at_ms().is_none()),
+            "last_successful_tunnel_at_ms must stay None after stop finishes"
+        );
+        drop(mobile);
+        bridge.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sequential_stop_is_idempotent_and_emits_single_disconnected() {
+        let fixture = tls_fixture();
+        let bridge = spawn_relay_ws_bridge().await;
+        let events = Arc::new(CapturedEvents(Mutex::new(Vec::new())));
+        let client = test_client_with_fixture(bridge.relay_origin, &fixture, events.clone());
+
+        let handler = client.clone();
+        assert!(client.spawn_tunnel_task(async move {
+            handler.handle_tunnel("normal".into()).await;
+        }));
+        tokio::time::timeout(Duration::from_secs(2), bridge.ws_accepted_rx)
+            .await
+            .expect("normal tunnel must dial relay")
+            .unwrap();
+
+        let client_config = crate::tls::mtls_config(
+            &sha256(fixture.ca.as_ref())[..16],
+            fixture.client_chain,
+            fixture.client_key,
+        )
+        .unwrap();
+        let mobile = tokio::time::timeout(
+            Duration::from_secs(2),
+            TlsConnector::from(Arc::new(client_config))
+                .connect(ServerName::try_from("spl.local").unwrap(), bridge.mobile_io),
+        )
+        .await
+        .expect("mobile mTLS handshake must complete")
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if health_snapshots(&events)
+                    .iter()
+                    .any(|health| health.last_successful_tunnel_at_ms().is_some())
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("normal tunnel must record success");
+
+        drop(mobile);
+        tokio::time::timeout(Duration::from_secs(2), bridge.ws_closed_rx)
+            .await
+            .expect("normal tunnel must complete after mobile closes")
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), client.stop())
+            .await
+            .expect("first stop must complete");
+        let count_disconnected = || {
+            events
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|event| matches!(event, RelayEvent::Disconnected))
+                .count()
+        };
+        assert_eq!(
+            count_disconnected(),
+            1,
+            "first stop must emit exactly one Disconnected event"
+        );
+        assert!(
+            client
+                .inner
+                .tunnel_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tasks
+                .is_empty()
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), client.stop())
+            .await
+            .expect("second sequential stop must return promptly");
+        assert_eq!(
+            count_disconnected(),
+            1,
+            "second sequential stop must not emit another Disconnected event"
+        );
+        assert!(
+            client
+                .inner
+                .tunnel_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tasks
+                .is_empty()
+        );
+        bridge.task.abort();
     }
 }

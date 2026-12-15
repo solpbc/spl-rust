@@ -5714,3 +5714,203 @@ async fn relay_bridge_streaming_bodyless_reset_after_head_fails_closed_and_prese
     home.pump_task.abort();
     relay.abort();
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end stalled-download stop test verifies relay, mobile, and loopback app teardown together"
+)]
+async fn home_relay_client_stop_under_stalled_download_closes_tunnel() {
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_origin = format!("http://{}", relay_listener.local_addr().unwrap());
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = app_listener.local_addr().unwrap().port();
+
+    let min_stalled_write = INITIAL_WINDOW + spl_home::MAX_STAGED_WRITE_BYTES_PER_STREAM;
+    let total_app_target = min_stalled_write + 16 * 1024 * 1024;
+    let app_written = Arc::new(AtomicUsize::new(0));
+    let app_written_task = Arc::clone(&app_written);
+
+    let app = tokio::spawn(async move {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), app_listener.accept())
+            .await
+            .expect("relay pipe must dial the loopback app")
+            .unwrap();
+        let mut request = [0_u8; 5];
+        socket.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, *b"hello");
+        let chunk = vec![0x5Au8; 64 * 1024];
+        let mut written = 0usize;
+        while written < total_app_target {
+            match socket.write_all(&chunk).await {
+                Ok(()) => {
+                    written += chunk.len();
+                    app_written_task.store(written, Ordering::SeqCst);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (mobile_sender, mobile_receiver) = tokio::sync::oneshot::channel();
+    let (pump_done_tx, pump_done_rx) = tokio::sync::oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let (listen_tcp, _) = relay_listener.accept().await.unwrap();
+        let mut listen = accept_hdr_async(listen_tcp, |request: &Request, response: Response| {
+            assert_eq!(request.uri().path(), "/session/listen");
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        listen
+            .send(Message::Text(
+                r#"{"type":"incoming","tunnel_id":"stalled-stop-tunnel"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let (tunnel_tcp, _) = relay_listener.accept().await.unwrap();
+        let tunnel = accept_hdr_async(tunnel_tcp, |request: &Request, response: Response| {
+            assert_eq!(request.uri().path(), "/tunnel/stalled-stop-tunnel");
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        let (relay_side, mobile_side) = tokio::io::duplex(2 * 1024 * 1024);
+        mobile_sender.send(mobile_side).unwrap();
+        let _ = pump_ws(tunnel, relay_side, None).await;
+        let _ = pump_done_tx.send(());
+        // Keep listen WS open independently so tunnel teardown cannot rely on listen close.
+        let _ = listen.next().await;
+    });
+
+    let fixture = home_tls_fixture();
+    let client = HomeRelayClient::new(HomeRelayClientConfig {
+        relay_origin,
+        service_token: ServiceToken::new("test-service-token".into()),
+        home_config: home_config(&fixture),
+        app_port,
+        dispatch_read_deadline: Duration::from_secs(2),
+        admission_ceiling: std::num::NonZeroUsize::new(1).unwrap(),
+        jitter: Arc::new(FixedRelayJitter),
+        events: Arc::new(TestRelayEvents),
+    });
+    let running = tokio::spawn({
+        let client = client.clone();
+        async move { client.run().await }
+    });
+
+    let mobile_io = tokio::time::timeout(Duration::from_secs(2), mobile_receiver)
+        .await
+        .expect("home must open the signaled tunnel")
+        .unwrap();
+    let config = mtls_config(
+        &spl_core::ca::sha256(fixture.ca.as_ref())[..16],
+        fixture.client_chain,
+        fixture.client_key,
+    )
+    .unwrap();
+    let mut mobile = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("spl.local").unwrap(), mobile_io)
+        .await
+        .unwrap();
+    mobile
+        .write_all(
+            &Frame::new(1, FLAG_OPEN | FLAG_DATA, b"hello".to_vec())
+                .encode()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    mobile.flush().await.unwrap();
+
+    // Drain all DATA frames the initial window permits without sending any WINDOW grant,
+    // stopping once a 150 ms quiet window proves genuine credit exhaustion.
+    let mut decoder = FrameDecoder::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut received = 0usize;
+    let stall_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < stall_deadline,
+            "stream failed to reach credit-exhausted quiet window; received={received}"
+        );
+        match tokio::time::timeout(Duration::from_millis(150), mobile.read(&mut buffer)).await {
+            Ok(Ok(0)) => panic!("unexpected EOF before credit exhaustion (received={received})"),
+            Ok(Ok(count)) => {
+                decoder.feed(&buffer[..count]);
+                for frame in decoder.drain().unwrap() {
+                    if frame.stream_id == 1 && (frame.flags & FLAG_DATA) != 0 {
+                        received += frame.payload.len();
+                    }
+                }
+            }
+            Ok(Err(e)) => panic!("unexpected mobile read error before stall: {e:?}"),
+            Err(_) => {
+                if received > INITIAL_WINDOW - spl_core::frame::RECOMMENDED_CHUNK {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(received > INITIAL_WINDOW - spl_core::frame::RECOMMENDED_CHUNK);
+    assert!(received <= INITIAL_WINDOW);
+
+    // Verify the loopback app writer has filled past INITIAL_WINDOW + staging
+    // and remains parked under credit exhaustion before stop().
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app_written.load(Ordering::SeqCst) <= min_stalled_write {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("app writer must push past INITIAL_WINDOW + MAX_STAGED_WRITE_BYTES_PER_STREAM");
+    assert!(
+        !app.is_finished(),
+        "loopback app writer must remain parked under credit exhaustion before stop()"
+    );
+
+    // Stop HomeRelayClient without mobile disconnecting: stop(), relay pump_ws,
+    // mobile read, and the blocked loopback app writer must all terminate within <= 2s.
+    tokio::time::timeout(Duration::from_secs(2), client.stop())
+        .await
+        .expect("HomeRelayClient::stop() must complete promptly under stalled credit");
+
+    tokio::time::timeout(Duration::from_secs(2), pump_done_rx)
+        .await
+        .expect("relay pump_ws tunnel task must close after HomeRelayClient::stop()")
+        .unwrap();
+
+    let mobile_end = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match mobile.read(&mut buffer).await {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await
+    .expect("stalled mobile read must unblock cleanly after HomeRelayClient::stop()");
+    assert!(
+        mobile_end.is_ok(),
+        "unexpected mobile read error after stop: {mobile_end:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), app)
+        .await
+        .expect("blocked loopback app writer must unblock and exit after HomeRelayClient::stop()")
+        .unwrap();
+
+    running.abort();
+    relay.abort();
+}

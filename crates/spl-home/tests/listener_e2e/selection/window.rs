@@ -9,7 +9,7 @@ use spl_home::{
     Claimed, CommitExchange, Issuance, JournalSigner, PairExchange, PairLeg, Persistence,
     VerifiedCommit, Window,
 };
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 
 const W: [u8; 16] = [3; 16];
 const SECRET: [u8; 32] = [5; 32];
@@ -25,10 +25,19 @@ async fn hello(
     w: [u8; 16],
     damage: usize,
 ) -> (PairLeg<DuplexStream>, Peer, Pending) {
+    hello_over(version, w, damage, |io| io).await
+}
+
+async fn hello_over<S: AsyncRead + AsyncWrite + Unpin>(
+    version: Version,
+    w: [u8; 16],
+    damage: usize,
+    wrap: impl FnOnce(DuplexStream) -> S,
+) -> (PairLeg<S>, Peer, Pending) {
     let boot = InnerTls::new().unwrap();
     let dial = device(vec![kx_group::SECP384R1], false);
     let (c, s) = duplex(65536);
-    let (leg, (peer, pending)) = tokio::join!(boot.select(s, || None, deadline()), async {
+    let (leg, (peer, pending)) = tokio::join!(boot.select(wrap(s), || None, deadline()), async {
         let mut peer = dial
             .connect("spl.local".try_into().unwrap(), c)
             .await
@@ -56,11 +65,11 @@ async fn hello(
     (leg, peer, pending)
 }
 
-async fn begun(
-    claim: Claimed<DuplexStream>,
+async fn begun<S: AsyncRead + AsyncWrite + Unpin>(
+    claim: Claimed<S>,
     mut peer: Peer,
     pending: Pending,
-) -> (PairExchange<DuplexStream>, Staged, Peer) {
+) -> (PairExchange<S>, Staged, Peer) {
     let ca = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let signer = JournalSigner::new(PrivatePkcs8KeyDer::from(ca.serialize_der()).into()).unwrap();
     let exchange = claim
@@ -127,12 +136,12 @@ fn data(id: u32, flags: u8, bytes: &[u8]) -> Frame {
     Frame::new(id, flags | FLAG_DATA, bytes.to_vec())
 }
 
-async fn issue(
-    claim: Claimed<DuplexStream>,
+async fn issue<S: AsyncRead + AsyncWrite + Unpin>(
+    claim: Claimed<S>,
     peer: Peer,
     pending: Pending,
     half_close: bool,
-) -> (Issuance<DuplexStream>, Staged, Peer) {
+) -> (Issuance<S>, Staged, Peer) {
     let (exchange, staged, mut peer) = Box::pin(begun(claim, peer, pending)).await;
     let flags = if half_close { FLAG_CLOSE } else { 0 };
     let mut bytes = wire(data(1, FLAG_OPEN, b"c"));
@@ -653,3 +662,6 @@ async fn verified_commit_checks_the_original_deadline_without_an_expiry_task() {
         assert!(window.register().is_none());
     }
 }
+
+#[path = "window/immediate.rs"]
+mod immediate;

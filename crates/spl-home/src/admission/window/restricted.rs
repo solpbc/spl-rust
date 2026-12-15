@@ -142,6 +142,20 @@ impl State {
     }
 }
 
+// Poll once even if the write used the last cooperative budget unit.
+// Never wait here: a pending flush must race incoming bytes read-first.
+async fn try_flush(writer: &mut (impl AsyncWrite + Unpin)) -> Result<bool, HomeError> {
+    use std::{future::poll_fn, pin::Pin, task::Poll};
+    tokio::task::unconstrained(poll_fn(|cx| {
+        Poll::Ready(match Pin::new(&mut *writer).poll_flush(cx) {
+            Poll::Ready(Ok(())) => Ok(true),
+            Poll::Ready(Err(_)) => Err(HomeError::PeerGone),
+            Poll::Pending => Ok(false),
+        })
+    }))
+    .await
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     async fn flush(&mut self) -> Result<(), HomeError> {
         self.drive(Some(()), |_| Err(HomeError::Closed)).await?;
@@ -158,8 +172,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         Ok(())
     }
 
-    // Prioritize readable bytes over every write, flush and return. An early
-    // header stays early even when only one byte preceded the flush.
+    // Drain before every write and before returning a decoded request.
+    // An early header stays early even if only its first byte was read.
     async fn drive<T>(
         &mut self,
         mut result: Option<T>,
@@ -210,9 +224,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                             } else {
                                 state.priority_len = state.priority_len.max(1);
                             }
-                            // TLS may have delivered the entire response. Try
-                            // the flush in this poll, without yielding first.
                             if state.output.is_empty() {
+                                // The peer may have read the whole reply inside
+                                // write(). Try its flush before reading again.
+                                // A stalled flush still gives early input priority.
+                                if sending && try_flush(&mut writer).await? {
+                                    state.retire()?;
+                                    return result.ok_or(HomeError::Closed);
+                                }
                                 continue;
                             }
                         }

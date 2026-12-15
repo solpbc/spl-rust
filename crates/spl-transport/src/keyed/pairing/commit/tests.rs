@@ -101,26 +101,6 @@ fn issue(csr: &[u8], ca: &rcgen::Certificate, key: &KeyPair, case: &str) -> (Vec
     )
 }
 
-fn bundle(jid: &str) -> Vec<u8> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    let origin = "https://relay.example";
-    let header = json!({"typ":"JWT","alg":"EdDSA","kid":"018bcfe5-6800-7000-8000-000000000002"});
-    let claims = json!({"iss":"relay.example","sub":format!("instance:{jid}"),"aud":"spl-relay","scope":"session.dial","ver":2,"instance_id":jid,"iat":20,"exp":5_000_000_000u64,"jti":"018bcfe5-6800-7000-8000-000000000001"});
-    let token = format!(
-        "{}.{}.{}",
-        B64.encode(header.to_string()),
-        B64.encode(claims.to_string()),
-        B64.encode([0; 64])
-    );
-    let mut wire = vec![2];
-    for value in [origin, &token] {
-        wire.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
-        wire.extend(value.as_bytes());
-    }
-    wire.extend(5_000_000_000u64.to_be_bytes());
-    wire
-}
-
 async fn client(
     io: DuplexStream,
     save: oneshot::Sender<Unconfirmed>,
@@ -202,7 +182,7 @@ async fn exercise(case: &str) {
     let ca = CertificateParams::default().self_signed(&key).unwrap();
     let jid = jid_from_spki(&key.public_key_der()).unwrap();
     let access = if case == "expiry" {
-        bundle(&jid)
+        crate::keyed::tests::relay_bundle(&jid, "https://relay.example")
     } else {
         Vec::new()
     };

@@ -652,3 +652,24 @@ pub(super) fn compressed_ca(key: &KeyPair) -> rcgen::Certificate {
         .signed_by(&Compressed(compressed), &ordinary, key)
         .unwrap()
 }
+
+pub(super) fn relay_bundle(jid: &str, origin: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use serde_json::json;
+    let header = json!({"typ":"JWT","alg":"EdDSA","kid":"018bcfe5-6800-7000-8000-000000000002"});
+    let claims = json!({"iss":"relay.example","sub":format!("instance:{jid}"),"aud":"spl-relay","scope":"session.dial","ver":2,"instance_id":jid,"iat":20,"exp":5_000_000_000u64,"jti":"018bcfe5-6800-7000-8000-000000000001"});
+    let token = format!(
+        "{}.{}.{}",
+        B64.encode(header.to_string()),
+        B64.encode(claims.to_string()),
+        B64.encode([0; 64])
+    );
+    let mut wire = vec![2];
+    for value in [origin, &token] {
+        wire.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+        wire.extend(value.as_bytes());
+    }
+    wire.extend(5_000_000_000u64.to_be_bytes());
+    wire
+}

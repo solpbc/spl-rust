@@ -145,7 +145,9 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+mod hosted;
 mod identity;
+pub use hosted::{RelayDevice, pair_relay_home};
 mod pairing;
 pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_home};
 mod movement;

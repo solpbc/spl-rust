@@ -14,6 +14,7 @@ use spl_core::{
 use tokio_rustls::client::TlsStream;
 
 /// Use only after establishing that the device-bound traffic key is absent.
+#[derive(Clone, Copy)]
 pub struct Restored<'a> {
     /// Predecessor handle.
     pub id: [u8; 16],
@@ -25,6 +26,7 @@ pub struct Restored<'a> {
 
 /// An operation already persisted alongside the new private key.
 /// Retry only with the original signed CSR and nonce.
+#[derive(Clone, Copy)]
 pub struct Operation<'a> {
     /// Random operation identifier.
     pub id: [u8; 16],

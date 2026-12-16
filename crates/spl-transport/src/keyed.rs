@@ -153,6 +153,8 @@ pub use hosted::{RelayDevice, pair_relay_home, pair_relay_home_with_options};
 pub use identity::staged_mark;
 mod pairing;
 pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_direct_home, pair_home};
+mod native_move;
+pub use native_move::NativeMove;
 mod movement;
 pub use movement::{Operation, Restored, Successor, move_device};
 

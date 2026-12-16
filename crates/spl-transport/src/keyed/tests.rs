@@ -144,7 +144,7 @@ fn approve(auth: Auth) -> [u8; 34] {
     live.authorized()
 }
 
-pub(super) async fn closed(tls: &mut TlsStream<DuplexStream>) {
+pub(super) async fn closed<S: AsyncRead + AsyncWrite + Unpin>(tls: &mut TlsStream<S>) {
     let mut buf = [0; 1];
     match tokio::time::timeout(LIMIT, tls.read(&mut buf))
         .await
@@ -438,12 +438,12 @@ async fn incremental_progress_cannot_extend_the_deadline() {
     closed(&mut tls).await;
 }
 
-async fn send_identity(
-    mut tls: TlsStream<DuplexStream>,
+async fn send_identity<S: AsyncRead + AsyncWrite + Unpin>(
+    mut tls: TlsStream<S>,
     auth: Auth,
     case: &str,
     signer: &dyn rustls::sign::Signer,
-) -> Result<TlsStream<DuplexStream>, Failure> {
+) -> Result<TlsStream<S>, Failure> {
     use spl_core::movement::identity_input;
     if case == "revoked" {
         let tomb = Tombstone::derive(&DEV, &[0; 32]).unwrap();

@@ -52,7 +52,12 @@ pub fn comparison(
 }
 
 mod enrollment;
+pub use spl_transport::keyed::{
+    Failure as MoveFailure, NativeMove, Operation, Restored, Successor,
+};
+mod movement;
 pub use enrollment::{Commit, Platform, Stage, enroll};
+pub use movement::{MoveKey, prepare_move, resume_move};
 
 pub use spl_transport::session::{NativeProof, NativeRoute, NativeSlot};
 

@@ -7,7 +7,7 @@ use spl_core::relay_window;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-pub(crate) const PROTOCOL_REVISION: &str = "b98dafbaa06b39e994aaee15184a7f6f5e62cae5";
+pub(crate) const PROTOCOL_REVISION: &str = "8c8fe994b8ec6f98c8cc54176ace4bb3ee3ad9f7";
 const VECTORS_PATH_FROM_MANIFEST: &str = "../../conformance/bundle/vectors.json";
 
 #[derive(Deserialize)]

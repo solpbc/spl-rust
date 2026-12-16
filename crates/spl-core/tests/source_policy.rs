@@ -107,7 +107,7 @@ fn protocol_mirror_has_exact_pinned_contents() -> Result<(), Box<dyn Error>> {
         ),
         (
             "spl2.md",
-            "9162a7c13f92d8ac56eac483e96b6a21abbeae32b2b9b9ebc0666d395ef93a12",
+            "e70aeb11dc7460c0ca98ed8092b35f7fe616e3addbd32da2ec84f883ba875c24",
         ),
         (
             "tokens.md",

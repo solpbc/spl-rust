@@ -15,10 +15,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const AUTHORITY_COMMIT: &str = "b98dafbaa06b39e994aaee15184a7f6f5e62cae5";
+const AUTHORITY_COMMIT: &str = "8c8fe994b8ec6f98c8cc54176ace4bb3ee3ad9f7";
 const AUTHORITY_MANIFEST_SHA256: &str =
-    "ca96764eca08a186e504668f42b234ece1ba9429b2ae3734124829e44f530e64";
-const BUNDLE_SEMVER: &str = "10.1.0";
+    "4c6096fb94a70e56784ae66604b698ffb325bed49c4dbaa0165afa456e32287a";
+const BUNDLE_SEMVER: &str = "10.1.1";
 const BUNDLE_SCHEMA_IDENTITY: &str = "spl.pair-link-definition-bundle.schema.v1";
 const ADOPTION_SCHEMA_VERSION: u32 = 1;
 const CONSUMER_IDENTIFIER: &str = "solpbc/spl-rust";

@@ -150,6 +150,7 @@ pub use carriers::{CarrierRoute, Carriers};
 mod hosted;
 mod identity;
 pub use hosted::{RelayDevice, pair_relay_home};
+pub use identity::staged_mark;
 mod pairing;
 pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_home};
 mod movement;

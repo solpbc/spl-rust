@@ -14,6 +14,7 @@
 
 pub mod abi;
 mod envelope;
+pub mod keyed;
 mod registry;
 
 use std::sync::{Arc, OnceLock, RwLock};

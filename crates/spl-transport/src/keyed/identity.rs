@@ -63,3 +63,43 @@ impl Journal {
         self.check_signature(der)
     }
 }
+
+fn within_pairing_bounds(ca_der: &[u8], leaf: &[u8], device_spki: &[u8]) -> bool {
+    [ca_der, leaf, device_spki]
+        .iter()
+        .all(|field| u16::try_from(field.len()).is_ok())
+}
+
+/// Recompute the local comparison mark from a reopened pairing on a blocking worker.
+/// The caller supplies the original device key's SPKI and holds responsibility
+/// for binding the display and its answer to the same storage revision.
+/// This checks public identity only. It cannot approve a pairing or admit traffic.
+pub fn staged_mark(
+    ca_der: &[u8],
+    leaf: &[u8],
+    device_spki: &[u8],
+    expected_jid: &str,
+    leaf_digest: &[u8; 32],
+) -> Option<spl_core::mark::Mark> {
+    if !within_pairing_bounds(ca_der, leaf, device_spki) || ca::sha256(leaf) != *leaf_digest {
+        return None;
+    }
+    let journal = Journal::from_ca(ca_der)?;
+    if journal.text != expected_jid
+        || canonical_spki(device_spki).ok()?.as_slice() == journal.key.as_ref()
+    {
+        return None;
+    }
+    journal.check_leaf(device_spki, leaf)?;
+    spl_core::mark::mark_from_jid(&journal.text).ok()
+}
+
+#[test]
+fn pairing_sizes_are_checked_before_hashing_or_der_parsing() {
+    let over = vec![0; 65536];
+    let max = &over[..65535];
+    assert!(within_pairing_bounds(max, max, max));
+    assert!(!within_pairing_bounds(&over, max, max));
+    assert!(!within_pairing_bounds(max, &over, max));
+    assert!(!within_pairing_bounds(max, max, &over));
+}

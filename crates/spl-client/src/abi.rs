@@ -44,7 +44,7 @@ use crate::envelope::{
 use crate::registry::{ManagedStream, registries};
 use crate::{current_host_resolver, runtime};
 
-fn catch_abi(f: impl FnOnce() -> Zeroizing<Vec<u8>>) -> Zeroizing<Vec<u8>> {
+pub(crate) fn catch_abi(f: impl FnOnce() -> Zeroizing<Vec<u8>>) -> Zeroizing<Vec<u8>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| err_json(AbiError::simple("internal_panic", "internal error")))
 }

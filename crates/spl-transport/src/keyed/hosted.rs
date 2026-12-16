@@ -33,20 +33,29 @@ pub async fn pair_relay_home(
     link: &Invitation,
     deadline: Instant,
 ) -> Result<PairingLeg<impl AsyncRead + AsyncWrite + Unpin + use<>>, Failure> {
+    pair_relay_home_with_options(link, deadline, &DialOptions::default()).await
+}
+
+/// Open one 08 leg with the native resolver and socket policy.
+///
+/// # Errors
+/// Refuses a failed resolution or handshake without changing the target.
+pub async fn pair_relay_home_with_options(
+    link: &Invitation,
+    deadline: Instant,
+    options: &DialOptions,
+) -> Result<PairingLeg<impl AsyncRead + AsyncWrite + Unpin + use<>>, Failure> {
     let connect = async {
         let (url, window) = pair_target(link).ok_or(Failure::Unavailable)?;
-        let ws = relay::dial_pair_relay_ws_with_options(
-            &url,
-            &window,
-            relay::outer_config(),
-            &DialOptions::default(),
-        )
-        .await
-        .map_err(|_| Failure::Unavailable)?;
+        let ws =
+            relay::dial_pair_relay_ws_with_options(&url, &window, relay::outer_config(), options)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
         Ok(Box::new(relay::WsByteDuplex::new(ws).0))
     };
     let stream = bounded(Box::pin(connect), deadline, &AtomicBool::new(false)).await?;
-    pair_home(stream, link, deadline).await
+    let handshake = Instant::now() + std::time::Duration::from_secs(5);
+    pair_home(stream, link, deadline.min(handshake)).await
 }
 
 /// The original route and device capability from one saved pairing.

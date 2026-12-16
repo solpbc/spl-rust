@@ -112,5 +112,40 @@ pub async fn pair_home<S: AsyncRead + AsyncWrite + Unpin>(
     bounded(attempt, deadline, &AtomicBool::new(false)).await
 }
 
+/// Try the validated 07 candidates in order. Reserve a share of the
+/// remaining budget for each and stop at the first verified home.
+///
+/// # Errors
+/// Refuses a relay invitation or exhaustion of the direct candidates.
+pub async fn pair_direct_home(
+    link: &Invitation,
+    deadline: Instant,
+    options: &crate::DialOptions,
+) -> Result<PairingLeg<tokio::net::TcpStream>, Failure> {
+    let Route::Direct { addresses, port } = link.route() else {
+        return Err(Failure::Unavailable);
+    };
+    for (index, ip) in addresses.iter().enumerate() {
+        let now = Instant::now();
+        let left = u32::try_from(addresses.len() - index).map_err(|_| Failure::Unavailable)?;
+        let share =
+            (deadline.saturating_duration_since(now) / left).min(std::time::Duration::from_secs(5));
+        if share.is_zero() {
+            break;
+        }
+        let until = now + share;
+        let attempt = async {
+            let socket = crate::socket_util::connect_tcp(&ip.to_string(), *port, share, options)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            pair_home(socket, link, until).await
+        };
+        if let Ok(Ok(leg)) = tokio::time::timeout_at(until, attempt).await {
+            return Ok(leg);
+        }
+    }
+    Err(Failure::Unavailable)
+}
+
 #[cfg(test)]
 mod tests;

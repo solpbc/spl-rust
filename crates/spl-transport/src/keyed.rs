@@ -149,10 +149,10 @@ mod carriers;
 pub use carriers::{CarrierRoute, Carriers};
 mod hosted;
 mod identity;
-pub use hosted::{RelayDevice, pair_relay_home};
+pub use hosted::{RelayDevice, pair_relay_home, pair_relay_home_with_options};
 pub use identity::staged_mark;
 mod pairing;
-pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_home};
+pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_direct_home, pair_home};
 mod movement;
 pub use movement::{Operation, Restored, Successor, move_device};
 

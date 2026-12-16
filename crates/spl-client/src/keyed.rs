@@ -50,3 +50,6 @@ pub fn comparison(
             .map_or_else(refused, |mark| ok_json(mark.to_render_spec()))
     })
 }
+
+mod enrollment;
+pub use enrollment::{Commit, Platform, Stage, enroll};

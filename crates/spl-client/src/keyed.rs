@@ -53,3 +53,72 @@ pub fn comparison(
 
 mod enrollment;
 pub use enrollment::{Commit, Platform, Stage, enroll};
+
+pub use spl_transport::session::{NativeProof, NativeRoute, NativeSlot};
+
+/// Open on a native background thread. Publish an opaque session only
+/// after verified admission, native confirmation and a live mux verdict.
+/// Use the existing stream, bridge and destruction operations on the handle.
+pub fn connect(id: [u8; 16], slot: std::sync::Arc<dyn NativeSlot>) -> Option<u64> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::runtime().block_on(async {
+            let options = spl_transport::DialOptions {
+                resolver: crate::current_host_resolver(),
+                ..Default::default()
+            };
+            let session = std::sync::Arc::new(spl_transport::session::SplSession::new_keyed(
+                id, slot, options,
+            ));
+            if session.connect(None).await.is_err() {
+                session.shutdown().await;
+                return None;
+            }
+            Some(crate::registry::registries().insert_session(session))
+        })
+    }))
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{abi, registry::registries};
+    use std::sync::Arc;
+
+    struct Missing;
+    impl NativeSlot for Missing {
+        fn current(&self) -> bool {
+            false
+        }
+        fn proof(&self) -> Option<NativeProof> {
+            None
+        }
+        fn admitted(&self) -> bool {
+            false
+        }
+        fn revoked(&self) {}
+    }
+    #[test]
+    fn fixed_routes_refuse_legacy_controls_at_the_registry() {
+        assert!(connect([1; 16], Arc::new(Missing)).is_none());
+        let id =
+            registries().insert_session(Arc::new(spl_transport::session::SplSession::new_keyed(
+                [1; 16],
+                Arc::new(Missing),
+                spl_transport::DialOptions::default(),
+            )));
+        for result in [
+            abi::session_update_endpoints(id, br#"{"endpoints":[]}"#),
+            abi::session_update_relay(id, b"{}"),
+            abi::session_request_upgrade(id, b"{}"),
+        ] {
+            assert_eq!(
+                result.as_slice(),
+                err_json(AbiError::simple("invalid_input", "fixed route")).as_slice()
+            );
+        }
+        drop(abi::session_destroy(id));
+        assert!(registries().get_session(id).is_none());
+    }
+}

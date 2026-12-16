@@ -35,6 +35,7 @@ pub enum CarrierRoute<'a> {
 pub struct Carriers {
     id: [u8; 16],
     retired: watch::Sender<bool>,
+    options: Option<crate::DialOptions>,
     // Keep the underlying route interruptible even while a caller
     // holds an unpolled admission future. The outer gate also covers
     // any plaintext buffered by TLS after admission.
@@ -69,9 +70,16 @@ impl Carriers {
         Self {
             id,
             retired: watch::channel(false).0,
+            options: None,
             routes: Arc::new(Mutex::new(Some(Registry::default()))),
             live: Arc::new(Mutex::new(Some(Registry::default()))),
         }
+    }
+
+    pub(crate) fn native(id: [u8; 16], options: crate::DialOptions) -> Self {
+        let mut owner = Self::new(id);
+        owner.options = Some(options);
+        owner
     }
 
     /// Permanently block new attempts and drop every attached transport.
@@ -109,10 +117,22 @@ impl Carriers {
         confirm: impl FnOnce([u8; 16]) -> F,
     ) -> Result<DialedCarrier, Failure> {
         let relay = matches!(route, CarrierRoute::Relay(_));
+        let options = self.options.clone();
         let connect: Dial = match route {
             CarrierRoute::Direct(addr) => Box::pin(async move {
                 if addr.port() == 0 || !(1..224).contains(&addr.ip().octets()[0]) {
                     return Err(Failure::Unavailable);
+                }
+                if let Some(options) = options {
+                    let stream = crate::socket_util::connect_tcp(
+                        &addr.ip().to_string(),
+                        addr.port(),
+                        deadline.saturating_duration_since(Instant::now()),
+                        &options,
+                    )
+                    .await
+                    .map_err(|_| Failure::Unavailable)?;
+                    return Ok(Box::new(stream) as Box<dyn CarrierIo>);
                 }
                 let stream = TcpStream::connect(addr)
                     .await
@@ -121,7 +141,7 @@ impl Carriers {
                 Ok(Box::new(stream) as Box<dyn CarrierIo>)
             }),
             CarrierRoute::Relay(device) => {
-                let dial = device.connect();
+                let dial = device.connect_with_options(options.unwrap_or_default());
                 Box::pin(async move { Ok(dial.await? as Box<dyn CarrierIo>) })
             }
         };

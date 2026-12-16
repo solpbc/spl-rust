@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 sol pbc
 
-//! Persistent multiplexed SPL/1 session combining direct/relay carrier dialing,
+//! Persistent multiplexed session combining direct/relay carrier dialing,
 //! streaming HTTP mux streams, optional loopback proxy attachment, keepalive
 //! management, background direct upgrade, and non-blocking event delivery.
 
@@ -570,8 +570,16 @@ struct LastDialState {
     unknown_journal: Option<UnknownJournal>,
 }
 
+mod native;
+pub use native::{NativeProof, NativeRoute, NativeSlot};
+
+enum Source {
+    Legacy(Arc<TransportClient>),
+    Keyed(native::Owner),
+}
+
 struct SessionCarrierOpener {
-    client: Arc<TransportClient>,
+    source: Source,
     events: Arc<StdMutex<VecDeque<SessionEvent>>>,
     last_dial: Arc<StdMutex<LastDialState>>,
 }
@@ -581,14 +589,21 @@ impl CarrierOpener for SessionCarrierOpener {
         &self,
         upstream_headers: &[(String, String)],
     ) -> Result<Vec<(String, String)>, TransportError> {
-        Ok(upstream_headers.to_vec())
+        match &self.source {
+            Source::Legacy(_) => Ok(upstream_headers.to_vec()),
+            Source::Keyed(owner) => owner.headers(upstream_headers),
+        }
     }
 
     fn dial_carrier(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<DialedCarrier, TransportError>> + Send + '_>> {
         Box::pin(async move {
-            match Box::pin(self.client.dial_carrier_with_meta()).await {
+            let result = match &self.source {
+                Source::Legacy(client) => Box::pin(client.dial_carrier_with_meta()).await,
+                Source::Keyed(owner) => owner.dial().await,
+            };
+            match result {
                 Ok((carrier, meta)) => {
                     let attempts_count = meta.attempts.len();
                     for attempt in meta.attempts {
@@ -645,9 +660,8 @@ fn push_event(queue: &Arc<StdMutex<VecDeque<SessionEvent>>>, event: SessionEvent
     guard.push_back(event);
 }
 
-/// Persistent SPL/1 client session shared by Android, macOS, and iOS adapters.
+/// Persistent client session shared by Android, macOS, and iOS adapters.
 pub struct SplSession {
-    client: Arc<TransportClient>,
     opener: Arc<SessionCarrierOpener>,
     carrier: Arc<MuxCarrier>,
     bridge: Mutex<Option<JournalBridgeHandle>>,
@@ -662,10 +676,37 @@ impl SplSession {
     /// Construct a new persistent session over `client`.
     #[must_use]
     pub fn new(client: Arc<TransportClient>, config: SessionConfig) -> Self {
+        Self::with_source(Source::Legacy(client), config)
+    }
+
+    /// Create an exclusively keyed session. The caller owns one current
+    /// generation and must connect successfully before publishing a handle.
+    pub fn new_keyed(id: [u8; 16], slot: Arc<dyn NativeSlot>, options: crate::DialOptions) -> Self {
+        Self::with_source(
+            Source::Keyed(native::Owner::new(id, slot, options)),
+            SessionConfig::default(),
+        )
+    }
+
+    /// Discovery and credential replacement belong to legacy sessions only.
+    pub fn is_keyed(&self) -> bool {
+        matches!(self.opener.source, Source::Keyed(_))
+    }
+
+    fn check_slot(&self) -> Result<(), SessionError> {
+        if let Source::Keyed(owner) = &self.opener.source {
+            owner
+                .check()
+                .map_err(|error| self.session_error_from_transport(&error))?;
+        }
+        Ok(())
+    }
+
+    fn with_source(source: Source, config: SessionConfig) -> Self {
         let events = Arc::new(StdMutex::new(VecDeque::new()));
         let last_dial = Arc::new(StdMutex::new(LastDialState::default()));
         let opener = Arc::new(SessionCarrierOpener {
-            client: client.clone(),
+            source,
             events: events.clone(),
             last_dial: last_dial.clone(),
         });
@@ -711,7 +752,6 @@ impl SplSession {
             status,
         ));
         Self {
-            client,
             opener,
             carrier,
             bridge: Mutex::new(None),
@@ -733,10 +773,12 @@ impl SplSession {
         &self,
         verdict_timeout_override: Option<Duration>,
     ) -> Result<SessionConnectInfo, SessionError> {
+        self.check_slot()?;
         let direct_t = verdict_timeout_override.unwrap_or(self.direct_verdict_timeout);
         let relay_t = verdict_timeout_override.unwrap_or(self.relay_verdict_timeout);
         match self.carrier.connect_and_verify(direct_t, relay_t).await {
             Ok(route) => {
+                self.check_slot()?;
                 let endpoint = self
                     .last_dial
                     .lock()
@@ -772,10 +814,12 @@ impl SplSession {
         &self,
         verdict_timeout_override: Option<Duration>,
     ) -> Result<SessionConnectInfo, SessionError> {
+        self.check_slot()?;
         let direct_t = verdict_timeout_override.unwrap_or(self.direct_verdict_timeout);
         let relay_t = verdict_timeout_override.unwrap_or(self.relay_verdict_timeout);
         match self.carrier.reconnect_and_verify(direct_t, relay_t).await {
             Ok(route) => {
+                self.check_slot()?;
                 let endpoint = self
                     .last_dial
                     .lock()
@@ -964,6 +1008,9 @@ impl SplSession {
         &self,
         verdict_timeout_override: Option<Duration>,
     ) -> SessionUpgradeResult {
+        let Source::Legacy(client) = &self.opener.source else {
+            return SessionUpgradeResult::Unreachable;
+        };
         if self.carrier.is_shut_down() {
             return SessionUpgradeResult::Unreachable;
         }
@@ -987,7 +1034,7 @@ impl SplSession {
                 return SessionUpgradeResult::AlreadyDirect;
             }
         }
-        let (dialed, meta) = match self.client.dial_direct_only_with_meta().await {
+        let (dialed, meta) = match client.dial_direct_only_with_meta().await {
             Ok(ok) => ok,
             Err(failure) => {
                 if !self.carrier.is_shut_down() {
@@ -1020,7 +1067,9 @@ impl SplSession {
 
     /// Update live direct endpoints in place without recreating the mTLS client config.
     pub fn update_endpoints(&self, endpoints: Vec<EndpointAddr>) {
-        self.client.update_endpoints(endpoints);
+        if let Source::Legacy(client) = &self.opener.source {
+            client.update_endpoints(endpoints);
+        }
     }
 
     /// Update live relay origin and/or device token in place (enforcing strict HTTPS pre-dial).
@@ -1033,7 +1082,10 @@ impl SplSession {
         relay_origin: Option<String>,
         device_token: Option<String>,
     ) -> Result<(), TransportError> {
-        self.client.update_relay(relay_origin, device_token).await
+        let Source::Legacy(client) = &self.opener.source else {
+            return Err(native::unavailable());
+        };
+        client.update_relay(relay_origin, device_token).await
     }
 
     /// Update keepalive cadence dynamically on the live carrier and across future reconnects.
@@ -1327,7 +1379,10 @@ impl SplSession {
             last_failure: bridge_snapshot.last_failure,
             stats: self.carrier.stats().snapshot(),
             bridge_port: (port != 0).then_some(port),
-            unknown_journals: self.client.unknown_journals(),
+            unknown_journals: match &self.opener.source {
+                Source::Legacy(client) => client.unknown_journals(),
+                Source::Keyed(_) => Vec::new(),
+            },
         }
     }
 
@@ -1335,6 +1390,9 @@ impl SplSession {
     /// Leaves the event queue intact so callers may drain trailing events via
     /// [`Self::poll_events`] before dropping the session.
     pub async fn shutdown(&self) {
+        if let Source::Keyed(owner) = &self.opener.source {
+            owner.shutdown().await;
+        }
         self.carrier.shutdown().await;
         let _ = self.stop_bridge().await;
     }

@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::io::{DuplexStream, duplex};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
+mod native;
 mod persistent;
 
 const DEV: [u8; 32] = [27; 32];

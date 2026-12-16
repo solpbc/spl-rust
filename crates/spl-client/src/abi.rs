@@ -1255,6 +1255,9 @@ pub fn session_update_endpoints(session_id: u64, req_json: &[u8]) -> Zeroizing<V
             Ok(s) => s,
             Err(e) => return e,
         };
+        if session.is_keyed() {
+            return err_json(AbiError::simple("invalid_input", "fixed route"));
+        }
         let req: UpdateEndpointsReq = match parse_req(req_json) {
             Ok(r) => r,
             Err(e) => return e,
@@ -1279,6 +1282,9 @@ pub fn session_update_relay(session_id: u64, req_json: &[u8]) -> Zeroizing<Vec<u
             Ok(s) => s,
             Err(e) => return e,
         };
+        if session.is_keyed() {
+            return err_json(AbiError::simple("invalid_input", "fixed route"));
+        }
         let req: UpdateRelayReq = match parse_req(req_json) {
             Ok(r) => r,
             Err(e) => return e,
@@ -1335,6 +1341,9 @@ pub fn session_request_upgrade(session_id: u64, req_json: &[u8]) -> Zeroizing<Ve
             Ok(s) => s,
             Err(e) => return e,
         };
+        if session.is_keyed() {
+            return err_json(AbiError::simple("invalid_input", "fixed route"));
+        }
         let timeout = match parse_optional_verdict_timeout(req_json) {
             Ok(t) => t,
             Err(e) => return e,

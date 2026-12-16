@@ -78,6 +78,13 @@ impl RelayDevice<'_> {
     pub(super) fn connect(
         &self,
     ) -> impl Future<Output = Result<Box<relay::WsByteDuplex>, Failure>> + use<> {
+        self.connect_with_options(DialOptions::default())
+    }
+
+    pub(super) fn connect_with_options(
+        &self,
+        options: DialOptions,
+    ) -> impl Future<Output = Result<Box<relay::WsByteDuplex>, Failure>> + use<> {
         let now = || {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -90,9 +97,10 @@ impl RelayDevice<'_> {
             let off = Failure::Unavailable;
             let (url, access) = target.ok_or(off)?;
             let token = access.bearer(&origin, now()?).ok_or(off)?;
-            let ws = relay::dial_relay_ws(&url, token, relay::outer_config())
-                .await
-                .map_err(|_| off)?;
+            let ws =
+                relay::dial_relay_ws_with_options(&url, token, relay::outer_config(), &options)
+                    .await
+                    .map_err(|_| off)?;
             Ok(Box::new(relay::WsByteDuplex::new(ws).0))
         }
     }

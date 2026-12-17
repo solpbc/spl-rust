@@ -5914,3 +5914,162 @@ async fn home_relay_client_stop_under_stalled_download_closes_tunnel() {
     running.abort();
     relay.abort();
 }
+
+// Real sockets and a wall-clock watchdog. Run explicitly with
+// cargo test -p spl-transport --test relay_round_trip session_routes -- --ignored
+mod session_routes {
+    use super::*;
+    use spl_transport::SelectedPath;
+    use spl_transport::client::ClientDialPolicy;
+    use spl_transport::session::{SessionConfig, SplSession};
+
+    async fn connect(silent: usize, direct: bool, allow_relay: bool) {
+        let fixture = home_bridge_fixture();
+        let relay = HomeRelayServer::start(&fixture).await;
+        let mut cred = fixture.relay_only_credential(relay.origin.clone());
+        let mut listeners = Vec::new();
+        // The kernel accepts TCP, but nobody answers the TLS ClientHello.
+        for _ in 0..(silent + usize::from(direct)) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            cred.endpoints.push(EndpointAddr {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            });
+            listeners.push(listener);
+        }
+        let expected = if direct {
+            listeners.last().unwrap().local_addr().unwrap().to_string()
+        } else {
+            relay.origin.clone()
+        };
+        let started = tokio::time::Instant::now();
+        let server = direct.then(|| {
+            let listener = listeners.pop().unwrap();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let dial_time = started.elapsed();
+                if !allow_relay {
+                    tokio::time::sleep(Duration::from_millis(5500)).await;
+                }
+                let home = spl_home::HomeConnection::accept(tcp, fixture.home_config)
+                    .await
+                    .unwrap();
+                (dial_time, home)
+            })
+        });
+        let client = TransportClient::new_with_policy(
+            cred,
+            None,
+            ClientDialPolicy {
+                allow_relay,
+                max_direct_attempts: 1,
+                max_relay_attempts: 1,
+                auto_refresh: false,
+                ..ClientDialPolicy::default()
+            },
+        )
+        .unwrap();
+        let session = SplSession::new(Arc::new(client), SessionConfig::default());
+        let info = tokio::time::timeout(Duration::from_secs(20), session.connect(None))
+            .await
+            .expect("session missed the 20-second deadline")
+            .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("{silent} silent, {:?} ready after {elapsed:?}", info.route);
+        assert_eq!(info.endpoint.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            info.route,
+            if direct {
+                SelectedPath::Direct
+            } else {
+                SelectedPath::Relay
+            }
+        );
+        assert_eq!(relay.ws_dials.load(Ordering::SeqCst), usize::from(!direct));
+        assert!(elapsed < Duration::from_secs(8));
+        if !direct {
+            assert!(elapsed >= Duration::from_secs(5));
+        }
+        // Winning must close all the losing sockets, including a pending handshake.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for listener in listeners {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut hello = Vec::new();
+                socket.read_to_end(&mut hello).await.unwrap();
+                assert!(!hello.is_empty());
+            }
+        })
+        .await
+        .expect("a silent candidate was skipped or left open");
+        session.shutdown().await;
+        if let Some(task) = server {
+            let (dial_time, _home) = task.await.unwrap();
+            assert!(dial_time < Duration::from_secs(if silent <= 2 { 2 } else { 5 }));
+        }
+        relay.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn later_direct() {
+        connect(2, true, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn relay_after_silence() {
+        connect(2, false, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn prompt_home() {
+        connect(0, true, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn tail_direct() {
+        connect(8, true, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn direct_only_keeps_its_handshake_budget() {
+        connect(0, true, false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn cancelling_drops_every_pending_dial() {
+        let fixture = home_bridge_fixture();
+        let relay = HomeRelayServer::start(&fixture).await;
+        let mut cred = fixture.relay_only_credential(relay.origin.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["127.0.0.1", "localhost"] {
+            cred.endpoints.push(EndpointAddr {
+                host: host.into(),
+                port,
+            });
+        }
+        let client = transport_client(cred, None);
+        let mut dial = Box::pin(client.dial_carrier_with_meta());
+        let sockets = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                _ = &mut dial => panic!("silent peers cannot win"),
+                sockets = async { [listener.accept().await.unwrap().0, listener.accept().await.unwrap().0] } => sockets,
+            }
+        }).await.unwrap();
+        drop(dial);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for mut socket in sockets {
+                socket.read_to_end(&mut Vec::new()).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 0);
+        relay.abort();
+    }
+}

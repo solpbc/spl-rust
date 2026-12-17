@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::connection::dial_tls_with_options;
@@ -25,6 +27,12 @@ use crate::{
 
 /// Relay transient retry count. Mirrors the LAN connection/handshake retry bound.
 const RELAY_MAX_TRANSIENT_ATTEMPTS: usize = 5;
+
+// Leave time for relay setup and the session verdict even on a network where
+// every local address silently drops packets.
+const DIRECT_BEFORE_RELAY: Duration = Duration::from_secs(5);
+const DIRECT_STAGGER: Duration = Duration::from_millis(50);
+const DIRECT_BATCH: usize = 8;
 
 /// Relay permission returned by a [`RelayFence`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -807,7 +815,10 @@ impl TransportClient {
         let mut last_lan_err: Option<TransportError> = None;
 
         if self.dial_policy.allow_direct {
-            match self.dial_direct_attempts(&mut attempts, None).await {
+            match self
+                .dial_direct_attempts(&mut attempts, None, self.dial_policy.allow_relay)
+                .await
+            {
                 Ok((carrier, endpoint)) => {
                     return Ok((
                         carrier,
@@ -873,7 +884,7 @@ impl TransportClient {
         &self,
     ) -> Result<(DialedCarrier, DialMeta), DialFailureWithMeta> {
         let mut attempts = Vec::new();
-        match self.dial_direct_attempts(&mut attempts, None).await {
+        match self.dial_direct_attempts(&mut attempts, None, false).await {
             Ok((carrier, endpoint)) => Ok((
                 carrier,
                 DialMeta {
@@ -895,83 +906,150 @@ impl TransportClient {
         &self,
         attempts: &mut Vec<DialAttemptRecord>,
         observer: Option<&crate::observe::OperationObserver>,
+        allow_relay: bool,
     ) -> Result<(DialedCarrier, String), TransportError> {
-        let max_attempts = self.dial_policy.max_direct_attempts;
-        if max_attempts == 0 {
-            return Err(TransportError::NoEndpoint);
-        }
         let endpoints = self.endpoints();
         if endpoints.is_empty() {
             return Err(TransportError::NoEndpoint);
         }
-        let mut last_err: Option<TransportError> = None;
-        for attempt in 0..max_attempts {
-            for endpoint in &endpoints {
+        let deadline = (allow_relay
+            && self.relay_eligible()
+            && relay_fence_permit(self.publication.as_ref()).is_ok())
+        .then(|| Instant::now() + DIRECT_BEFORE_RELAY);
+        let mut last_err = None;
+        for attempt in 0..self.dial_policy.max_direct_attempts {
+            if attempt > 0 {
+                let retry = Instant::now() + Duration::from_millis(250 * attempt as u64);
+                if deadline.is_some_and(|end| retry >= end) {
+                    break;
+                }
+                tokio::time::sleep_until(retry).await;
+            }
+            let mut batches = endpoints.chunks(DIRECT_BATCH);
+            while let Some(batch) = batches.next() {
+                // Reserve a share for later batches even if this entire batch stalls.
+                let now = Instant::now();
+                if deadline.is_some_and(|end| now >= end) {
+                    return Err(
+                        last_err.unwrap_or(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+                    );
+                }
+                let until = deadline.map(|end| {
+                    now + end.saturating_duration_since(now)
+                        / u32::try_from(batches.len() + 1).unwrap_or(u32::MAX)
+                });
+                match self
+                    .dial_direct_batch(batch, until, attempts, observer)
+                    .await
+                {
+                    Ok(winner) => return Ok(winner),
+                    Err(error) => last_err = Some(prefer_refusal(last_err, error)),
+                }
+            }
+            if !matches!(
+                last_err,
+                Some(
+                    TransportError::Tls(_)
+                        | TransportError::UnknownJournal(_)
+                        | TransportError::Io(_)
+                )
+            ) {
+                break;
+            }
+        }
+        Err(last_err.unwrap_or(TransportError::NoEndpoint))
+    }
+
+    async fn dial_direct_batch(
+        &self,
+        batch: &[EndpointAddr],
+        deadline: Option<Instant>,
+        attempts: &mut Vec<DialAttemptRecord>,
+        observer: Option<&crate::observe::OperationObserver>,
+    ) -> Result<(DialedCarrier, String), TransportError> {
+        let start = Instant::now();
+        let stagger = deadline.map_or(DIRECT_STAGGER, |end| {
+            DIRECT_STAGGER.min(end.saturating_duration_since(start) / (2 * batch.len() as u32))
+        });
+        let mut pending = FuturesUnordered::new();
+        for (index, endpoint) in batch.iter().enumerate() {
+            pending.push(async move {
+                if index > 0 {
+                    tokio::time::sleep_until(start + stagger * index as u32).await;
+                }
                 note_dial_attempt(observer);
-                let addr_str = crate::endpoint_address(&endpoint.host, endpoint.port);
-                let dialed = dial_tls_with_options(
+                let dial = dial_tls_with_options(
                     self.config.clone(),
                     &endpoint.host,
                     endpoint.port,
                     &self.dial_policy.dial_options,
-                )
-                .await;
-                self.note_dial(Some(&addr_str), dialed.as_ref().map(|_| ()));
-                let ordinal = attempts.len();
-                match dialed {
-                    Ok(stream) => {
-                        note_direct_success(observer);
-                        note_selected_path(observer, crate::request::SelectedPath::Direct);
-                        attempts.push(DialAttemptRecord {
-                            ordinal,
-                            route: "direct",
-                            endpoint: Some(addr_str.clone()),
-                            phase: "dial",
-                            failure_class: None,
-                            alert_code: None,
-                            relay_close: None,
-                            relay_status: None,
-                        });
-                        return Ok((
-                            DialedCarrier {
-                                stream: Box::new(stream),
-                                kind: CarrierKind::Lan,
-                            },
-                            addr_str,
-                        ));
-                    }
-                    Err(error) => {
-                        let alert_code = match &error {
-                            TransportError::Io(io_err) => tls_alert_code(io_err),
-                            _ => None,
-                        };
-                        attempts.push(DialAttemptRecord {
-                            ordinal,
-                            route: "direct",
-                            endpoint: Some(addr_str),
-                            phase: "dial",
-                            failure_class: Some(transport_error_code(&error)),
-                            alert_code,
-                            relay_close: None,
-                            relay_status: None,
-                        });
-                        last_err = Some(prefer_refusal(last_err.take(), error));
-                    }
+                );
+                let result = match deadline {
+                    Some(end) => tokio::time::timeout_at(end, dial)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+                        }),
+                    None => dial.await,
+                };
+                (index, result)
+            });
+        }
+
+        let mut failures = Vec::new();
+        let mut winner = None;
+        while let Some((index, result)) = pending.next().await {
+            let endpoint = &batch[index];
+            let address = crate::endpoint_address(&endpoint.host, endpoint.port);
+            self.note_dial(Some(&address), result.as_ref().map(|_| ()));
+            match result {
+                Ok(stream) => {
+                    winner = Some((
+                        DialedCarrier {
+                            stream: Box::new(stream),
+                            kind: CarrierKind::Lan,
+                        },
+                        address,
+                    ));
+                    break;
                 }
+                Err(error) => failures.push((index, address, error)),
             }
-            if attempt + 1 >= max_attempts {
-                break;
-            }
-            match &last_err {
-                Some(
-                    TransportError::Tls(_)
-                    | TransportError::UnknownJournal(_)
-                    | TransportError::Io(_),
-                ) => {
-                    tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
-                }
-                _ => break,
-            }
+        }
+        drop(pending);
+        // Failure ties follow endpoint order, independent of socket scheduling.
+        failures.sort_unstable_by_key(|(index, ..)| *index);
+        let mut last_err = None;
+        for (_, address, error) in failures {
+            attempts.push(DialAttemptRecord {
+                ordinal: attempts.len(),
+                route: "direct",
+                endpoint: Some(address),
+                phase: "dial",
+                failure_class: Some(transport_error_code(&error)),
+                alert_code: match &error {
+                    TransportError::Io(io_err) => tls_alert_code(io_err),
+                    _ => None,
+                },
+                relay_close: None,
+                relay_status: None,
+            });
+            last_err = Some(prefer_refusal(last_err, error));
+        }
+        if let Some((carrier, address)) = winner {
+            note_direct_success(observer);
+            note_selected_path(observer, crate::request::SelectedPath::Direct);
+            attempts.push(DialAttemptRecord {
+                ordinal: attempts.len(),
+                route: "direct",
+                endpoint: Some(address.clone()),
+                phase: "dial",
+                failure_class: None,
+                alert_code: None,
+                relay_close: None,
+                relay_status: None,
+            });
+            return Ok((carrier, address));
         }
         Err(last_err.unwrap_or(TransportError::NoEndpoint))
     }
@@ -1189,7 +1267,10 @@ impl TransportClient {
         let mut last_err: Option<TransportError> = None;
         if self.dial_policy.allow_direct {
             let mut attempts = Vec::new();
-            match self.dial_direct_attempts(&mut attempts, observer).await {
+            match self
+                .dial_direct_attempts(&mut attempts, observer, self.dial_policy.allow_relay)
+                .await
+            {
                 Ok((carrier, _)) => return Ok(carrier),
                 Err(error) => last_err = Some(error),
             }

@@ -59,6 +59,7 @@ pub async fn pair_relay_home_with_options(
 }
 
 /// The original route and device capability from one saved pairing.
+#[derive(Clone, Copy)]
 pub struct RelayDevice<'a> {
     /// Canonical HTTPS origin selected by the invitation.
     pub origin: &'a str,

@@ -170,3 +170,174 @@ fn render_only_the_locally_verified_mark() {
         assert!(bad.as_slice().eq(refusal.as_slice()));
     }
 }
+
+fn run_loopback_peer(std_listener: std::net::TcpListener, id: [u8; 16], dev: [u8; 32]) {
+    use rcgen::PKCS_ECDSA_P384_SHA384;
+    use rustls::{
+        ServerConfig, crypto::aws_lc_rs::default_provider, pki_types::PrivatePkcs8KeyDer,
+    };
+    use spl_core::{
+        frame::FrameDecoder,
+        proof::{Auth, Lookup, ProofKind, Verified},
+    };
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = CertificateParams::default();
+        params.not_after = rcgen::date_time_ymd(2000, 1, 1);
+        let cert = params.self_signed(&key).unwrap();
+        let mut cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        cfg.alpn_protocols = vec![b"solstone-spl/2".to_vec()];
+        cfg.send_tls13_tickets = 0;
+        let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+            .accept(tcp)
+            .await
+            .unwrap();
+        let channel_binding = stream
+            .get_ref()
+            .1
+            .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+            .unwrap();
+        let mut auth_wire = [0u8; 51];
+        stream.read_exact(&mut auth_wire).await.unwrap();
+        let auth = Auth::decode(&auth_wire, channel_binding).unwrap();
+        assert!(auth.lookup() == (id, ProofKind::Traffic));
+        let Ok(Verified::Live(live)) = auth.verify(Lookup::Live {
+            id,
+            dev: &dev,
+            mig: &[0; 32],
+        }) else {
+            return;
+        };
+        stream.write_all(&live.authorized()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut decoder = FrameDecoder::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            decoder.feed(&buf[..n]);
+            for frame in decoder.drain().unwrap() {
+                if let Some(pong) = frame.control_pong() {
+                    let _ = stream.write_all(&pong.encode().unwrap()).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn connect_slot_loads_proof_once_and_does_not_leak_handles() {
+    use spl_client::keyed::{NativeProof, NativeRoute, NativeSlot, connect_slot};
+    use std::{
+        net::Ipv4Addr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use zeroize::Zeroizing;
+
+    struct CountingSlot {
+        active: bool,
+        port: Option<u16>,
+        proof_calls: AtomicUsize,
+        id: [u8; 16],
+        dev: [u8; 32],
+    }
+    impl NativeSlot for CountingSlot {
+        fn current(&self) -> bool {
+            self.active
+        }
+        fn proof(&self) -> Option<NativeProof> {
+            self.proof_calls.fetch_add(1, Ordering::AcqRel);
+            Some(NativeProof {
+                id: self.id,
+                device: Zeroizing::new(self.dev),
+                route: NativeRoute::Direct(vec![Ipv4Addr::LOCALHOST], self.port?),
+            })
+        }
+        fn admitted(&self) -> bool {
+            true
+        }
+        fn revoked(&self) {}
+    }
+
+    let inactive = Arc::new(CountingSlot {
+        active: false,
+        port: Some(7657),
+        proof_calls: AtomicUsize::new(0),
+        id: [3; 16],
+        dev: [4; 32],
+    });
+    assert!(connect_slot(inactive.clone()).is_none());
+    assert_eq!(inactive.proof_calls.load(Ordering::Acquire), 0);
+    assert_eq!(Arc::strong_count(&inactive), 1);
+
+    let empty = Arc::new(CountingSlot {
+        active: true,
+        port: None,
+        proof_calls: AtomicUsize::new(0),
+        id: [3; 16],
+        dev: [4; 32],
+    });
+    assert!(connect_slot(empty.clone()).is_none());
+    assert_eq!(empty.proof_calls.load(Ordering::Acquire), 1);
+    assert_eq!(Arc::strong_count(&empty), 1);
+
+    let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let closed = Arc::new(CountingSlot {
+        active: true,
+        port: Some(closed_port),
+        proof_calls: AtomicUsize::new(0),
+        id: [3; 16],
+        dev: [4; 32],
+    });
+    assert!(connect_slot(closed.clone()).is_none());
+    assert_eq!(closed.proof_calls.load(Ordering::Acquire), 1);
+    assert_eq!(Arc::strong_count(&closed), 1);
+
+    // Isolated binary avoids racing enrollment/tests.rs's process-wide HOST_RESOLVER.
+    let id = [0x11; 16];
+    let dev = [0x22; 32];
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    std_listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || run_loopback_peer(std_listener, id, dev));
+    let live = Arc::new(CountingSlot {
+        active: true,
+        port: Some(port),
+        proof_calls: AtomicUsize::new(0),
+        id,
+        dev,
+    });
+    let session_id = connect_slot(live.clone()).unwrap();
+    assert_eq!(live.proof_calls.load(Ordering::Acquire), 1);
+    drop(abi::session_destroy(session_id));
+    assert_eq!(
+        call_err(abi::session_wait_events(session_id, 1, 0))["code"],
+        "not_found"
+    );
+    assert_eq!(Arc::strong_count(&live), 1);
+    server.join().unwrap();
+}

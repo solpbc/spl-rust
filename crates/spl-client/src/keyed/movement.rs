@@ -2,7 +2,6 @@
 // Copyright (c) 2026 sol pbc
 
 use super::{MoveFailure, NativeMove, Successor};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use spl_transport::{DialOptions, credential::generate_p256_csr};
 use zeroize::Zeroizing;
 
@@ -20,17 +19,9 @@ pub struct MoveKey {
 /// Generate once per new operation. Never regenerate for an interrupted attempt.
 pub fn prepare_move() -> Option<MoveKey> {
     let key = generate_p256_csr("iOS").ok()?;
-    let csr = STANDARD
-        .decode(
-            key.csr_pem
-                .lines()
-                .filter(|line| !line.starts_with('-'))
-                .collect::<String>(),
-        )
-        .ok()?;
     Some(MoveKey {
         private_key: key.key_pem,
-        csr,
+        csr: key.csr_der,
         spki: key.public_key_spki_der,
     })
 }

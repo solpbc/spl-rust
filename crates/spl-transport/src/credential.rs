@@ -94,8 +94,12 @@ impl Drop for ZeroizingKeyPair {
 pub struct GeneratedCsr {
     /// PEM-encoded PKCS#8 P-256 private key.
     pub key_pem: Zeroizing<String>,
+    /// DER-encoded PKCS#8 P-256 private key.
+    pub key_pkcs8_der: Zeroizing<Vec<u8>>,
     /// PEM-encoded PKCS#10 certificate signing request.
     pub csr_pem: String,
+    /// DER-encoded PKCS#10 certificate signing request.
+    pub csr_der: Vec<u8>,
     /// DER-encoded `SubjectPublicKeyInfo` matching `key_pem`.
     pub public_key_spki_der: Vec<u8>,
 }
@@ -105,7 +109,9 @@ impl fmt::Debug for GeneratedCsr {
         formatter
             .debug_struct("GeneratedCsr")
             .field("key_pem", &"<redacted>")
+            .field("key_pkcs8_der", &"<redacted>")
             .field("csr_pem_len", &self.csr_pem.len())
+            .field("csr_der_len", &self.csr_der.len())
             .field("public_key_spki_der_len", &self.public_key_spki_der.len())
             .finish()
     }
@@ -113,7 +119,9 @@ impl fmt::Debug for GeneratedCsr {
 
 pub(crate) struct GeneratedKey {
     pub(crate) key_pem: String,
+    pub(crate) key_pkcs8_der: Zeroizing<Vec<u8>>,
     pub(crate) csr_pem: String,
+    pub(crate) csr_der: Vec<u8>,
     pub(crate) public_key_spki_der: Vec<u8>,
 }
 
@@ -160,7 +168,9 @@ pub fn generate_p256_csr(device_label: &str) -> Result<GeneratedCsr, TransportEr
     let generated = generate_csr(device_label)?;
     Ok(GeneratedCsr {
         key_pem: Zeroizing::new(generated.key_pem.clone()),
+        key_pkcs8_der: generated.key_pkcs8_der.clone(),
         csr_pem: generated.csr_pem.clone(),
+        csr_der: generated.csr_der.clone(),
         public_key_spki_der: generated.public_key_spki_der.clone(),
     })
 }
@@ -180,12 +190,15 @@ pub(crate) fn generate_csr(device_label: &str) -> Result<GeneratedKey, Transport
     let csr = params
         .serialize_request(&key_pair.0)
         .map_err(|error| TransportError::Crypto(format!("csr serialize: {error}")))?;
+    let csr_der = csr.der().to_vec();
     let csr_pem = csr
         .pem()
         .map_err(|error| TransportError::Crypto(format!("csr pem: {error}")))?;
     Ok(GeneratedKey {
         key_pem: key_pair.0.serialize_pem(),
+        key_pkcs8_der: Zeroizing::new(key_pair.0.serialize_der()),
         csr_pem,
+        csr_der,
         public_key_spki_der: key_pair.0.public_key_der(),
     })
 }
@@ -212,6 +225,30 @@ mod tests {
         assert!(g.key_pem.contains("BEGIN PRIVATE KEY"));
         let key = KeyPair::from_pem(&g.key_pem).unwrap();
         assert_eq!(g.public_key_spki_der, key.public_key_der());
+    }
+
+    #[test]
+    fn generated_p256_csr_exposes_matching_der_and_redacts_debug() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateSigningRequestDer, PrivatePkcs8KeyDer};
+        let csr = generate_p256_csr("desktop-test").unwrap();
+        let expected_csr_der =
+            CertificateSigningRequestDer::from_pem_slice(csr.csr_pem.as_bytes()).unwrap();
+        let expected_key_der = PrivatePkcs8KeyDer::from_pem_slice(csr.key_pem.as_bytes()).unwrap();
+        assert_eq!(csr.csr_der, expected_csr_der.as_ref());
+        assert_eq!(
+            csr.key_pkcs8_der.as_slice(),
+            expected_key_der.secret_pkcs8_der()
+        );
+        assert_eq!(
+            spl_core::ca::csr_spki(&csr.csr_der).unwrap(),
+            csr.public_key_spki_der.as_slice()
+        );
+        let rendered = format!("{csr:?}");
+        assert!(rendered.contains("key_pem: \"<redacted>\""));
+        assert!(rendered.contains("key_pkcs8_der: \"<redacted>\""));
+        assert!(!rendered.contains(csr.key_pem.as_str()));
+        assert!(!rendered.contains(&format!("{:?}", csr.key_pkcs8_der.as_slice())));
     }
 
     #[test]

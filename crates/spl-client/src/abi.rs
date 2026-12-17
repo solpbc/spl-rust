@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 sol pbc
 
-//! Safe JSON-envelope ABI functions implementing the canonical 32-function
+//! Safe JSON-envelope ABI functions implementing the canonical 33-function
 //! contract declared in `include/spl_client_ffi.h`.
 //!
 //! Every function accepts UTF-8 JSON bytes (or opaque `u64` handles / raw body
@@ -1822,6 +1822,46 @@ enum SessionEventJson {
     },
 }
 
+fn map_session_events(events: Vec<SessionEvent>) -> Vec<SessionEventJson> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            SessionEvent::StateChanged {
+                connected,
+                route,
+                endpoint,
+                terminal_reason,
+            } => SessionEventJson::StateChanged {
+                connected,
+                route: route.map(route_str),
+                endpoint,
+                terminal_reason: terminal_reason.map(stop_str),
+            },
+            SessionEvent::AttemptEvent(a) => SessionEventJson::AttemptEvent {
+                ordinal: a.ordinal,
+                route: a.route,
+                endpoint: a.endpoint,
+                phase: a.phase,
+                failure_class: a.failure_class,
+                alert_code: a.alert_code,
+                relay_close: a.relay_close,
+                relay_status: a.relay_status,
+            },
+            SessionEvent::UnknownJournal(u) => SessionEventJson::UnknownJournal {
+                address: u.address,
+                jid: u.jid,
+            },
+            SessionEvent::PeerStreamReset { stream_id, reason } => {
+                SessionEventJson::PeerStreamReset {
+                    stream_id,
+                    reason: peer_reset_str(reason),
+                    code: Some(peer_reset_code(reason)),
+                }
+            }
+        })
+        .collect()
+}
+
 /// Strictly non-blocking drain of up to `max` queued session events. Remains
 /// drainable after [`session_shutdown`] right up until [`session_destroy`].
 pub fn session_poll_events(session_id: u64, max: usize) -> Zeroizing<Vec<u8>> {
@@ -1830,45 +1870,30 @@ pub fn session_poll_events(session_id: u64, max: usize) -> Zeroizing<Vec<u8>> {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let events: Vec<SessionEventJson> = session
-            .poll_events(max)
-            .into_iter()
-            .map(|event| match event {
-                SessionEvent::StateChanged {
-                    connected,
-                    route,
-                    endpoint,
-                    terminal_reason,
-                } => SessionEventJson::StateChanged {
-                    connected,
-                    route: route.map(route_str),
-                    endpoint,
-                    terminal_reason: terminal_reason.map(stop_str),
-                },
-                SessionEvent::AttemptEvent(a) => SessionEventJson::AttemptEvent {
-                    ordinal: a.ordinal,
-                    route: a.route,
-                    endpoint: a.endpoint,
-                    phase: a.phase,
-                    failure_class: a.failure_class,
-                    alert_code: a.alert_code,
-                    relay_close: a.relay_close,
-                    relay_status: a.relay_status,
-                },
-                SessionEvent::UnknownJournal(u) => SessionEventJson::UnknownJournal {
-                    address: u.address,
-                    jid: u.jid,
-                },
-                SessionEvent::PeerStreamReset { stream_id, reason } => {
-                    SessionEventJson::PeerStreamReset {
-                        stream_id,
-                        reason: peer_reset_str(reason),
-                        code: Some(peer_reset_code(reason)),
-                    }
-                }
-            })
-            .collect();
+        let events = map_session_events(session.poll_events(max));
         ok_json(serde_json::json!({ "events": events }))
+    })
+}
+
+/// Wait up to `timeout_ms` milliseconds on the calling thread for up to `max`
+/// queued session events, returning `{"events": [...], "closed": bool}`.
+///
+/// Returns immediately when events are already queued, when `max == 0` (without
+/// draining), or once [`session_shutdown`] / [`session_destroy`] has closed the
+/// session (`"closed": true`). Callers should continue draining while `events`
+/// is non-empty and stop without sleeping once `events` is empty and `closed`
+/// is `true`. Passing `u64::MAX` waits unboundedly without overflowing.
+pub fn session_wait_events(session_id: u64, max: usize, timeout_ms: u64) -> Zeroizing<Vec<u8>> {
+    catch_abi(|| {
+        let session = match require_session(session_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let batch = runtime().block_on(session.wait_events(max, Duration::from_millis(timeout_ms)));
+        ok_json(serde_json::json!({
+            "events": map_session_events(batch.events),
+            "closed": batch.closed,
+        }))
     })
 }
 

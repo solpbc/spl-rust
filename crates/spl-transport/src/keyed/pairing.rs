@@ -3,8 +3,12 @@
 
 //! SPL/2 pairing through COMMIT. No unrestricted access to inner TLS.
 use super::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, Failure, Instant, bounded,
-    identity::Journal, inner,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, DEFAULT_CANDIDATE_CAP, Failure,
+    Instant, bounded, candidate_deadline, identity::Journal, inner, pair_relay_home_with_options,
+};
+use crate::{
+    DialOptions,
+    credential::{GeneratedCsr, generate_p256_csr},
 };
 use spl_core::{
     mark::{Mark, MarkError, mark_from_jid},
@@ -127,13 +131,15 @@ pub async fn pair_direct_home(
     };
     for (index, ip) in addresses.iter().enumerate() {
         let now = Instant::now();
-        let left = u32::try_from(addresses.len() - index).map_err(|_| Failure::Unavailable)?;
-        let share =
-            (deadline.saturating_duration_since(now) / left).min(std::time::Duration::from_secs(5));
-        if share.is_zero() {
+        let Some(until) = candidate_deadline(
+            now,
+            deadline,
+            addresses.len() - index,
+            Some(DEFAULT_CANDIDATE_CAP),
+        ) else {
             break;
-        }
-        let until = now + share;
+        };
+        let share = until.saturating_duration_since(now);
         let attempt = async {
             let socket = crate::socket_util::connect_tcp(&ip.to_string(), *port, share, options)
                 .await
@@ -145,6 +151,90 @@ pub async fn pair_direct_home(
         }
     }
     Err(Failure::Unavailable)
+}
+
+/// Caller-supplied display metadata for [`enroll_leg`] and [`enroll_invitation`].
+#[derive(Clone, Copy)]
+pub struct DeviceInfo<'a> {
+    /// Device name supplied by this client.
+    pub device_label: &'a str,
+    /// Optional platform hint (for example `"ios"`, `"macos"`, `"android"`, `"linux"`, `"windows"`).
+    pub platform: Option<&'a str>,
+    /// Optional client label.
+    pub client_label: Option<&'a str>,
+}
+
+/// Generate a fresh P-256 keypair and CSR, run [`PairingLeg::enroll`], encode
+/// any required relay bundle for `route`, and pass the staged record to the
+/// synchronous `persist` callback before `COMMIT`.
+///
+/// For `Route::Relay(origin)`, if the system clock is unavailable or
+/// [`Unconfirmed::relay_bundle_wire`] returns `None`, staging aborts (returning
+/// `false` to `COMMIT`) without invoking `persist`. For `Route::Direct`, the
+/// bundle slice is `None` and `record.relay` is left intact so callers enforce
+/// their own direct-route relay policy.
+///
+/// # Errors
+///
+/// Returns [`Failure::Unavailable`] before `COMMIT` (or if CSR generation fails)
+/// and [`Failure::Uncertain`] after `COMMIT` has been attempted without a reply.
+pub async fn enroll_leg<S: AsyncRead + AsyncWrite + Unpin>(
+    leg: PairingLeg<S>,
+    route: &Route,
+    info: DeviceInfo<'_>,
+    deadline: Instant,
+    persist: impl FnOnce(Unconfirmed, &GeneratedCsr, Option<&[u8]>) -> bool,
+) -> Result<(), Failure> {
+    let key = generate_p256_csr(info.device_label).map_err(|_| Failure::Unavailable)?;
+    let device = Enrollment {
+        csr: &key.csr_der,
+        spki: &key.public_key_spki_der,
+        device_label: info.device_label,
+        platform: info.platform,
+        client_label: info.client_label,
+    };
+    let stage = |record: Unconfirmed| {
+        let bundle = match route {
+            Route::Direct { .. } => Some(None),
+            Route::Relay(origin) => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| record.relay_bundle_wire(origin, elapsed.as_secs()))
+                .map(Some),
+        };
+        let ok =
+            bundle.is_some_and(|wire| persist(record, &key, wire.as_deref().map(Vec::as_slice)));
+        std::future::ready(ok)
+    };
+    leg.enroll(device, stage, deadline).await
+}
+
+/// Dial the validated SPL/2 invitation route (direct candidate order or relay)
+/// and run [`enroll_leg`] within `deadline`.
+///
+/// # Errors
+///
+/// Returns [`Failure::Unavailable`] when dialing, verification, or pre-commit
+/// staging fails, and [`Failure::Uncertain`] if `COMMIT` was attempted without
+/// a reply.
+pub async fn enroll_invitation(
+    link: &Invitation,
+    info: DeviceInfo<'_>,
+    deadline: Instant,
+    options: &DialOptions,
+    persist: impl FnOnce(Unconfirmed, &GeneratedCsr, Option<&[u8]>) -> bool,
+) -> Result<(), Failure> {
+    let route = link.route();
+    match route {
+        Route::Direct { .. } => {
+            let leg = pair_direct_home(link, deadline, options).await?;
+            enroll_leg(leg, route, info, deadline, persist).await
+        }
+        Route::Relay(_) => {
+            let leg = pair_relay_home_with_options(link, deadline, options).await?;
+            enroll_leg(leg, route, info, deadline, persist).await
+        }
+    }
 }
 
 #[cfg(test)]

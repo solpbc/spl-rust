@@ -4,14 +4,20 @@
 //! Restored phone only (proto/spl2.md, Phone move and revocation).
 //! No carrier, registry handle, device retirement or traffic admission here.
 
-use super::{Failure, Operation, RelayDevice, Restored, Successor, identity::Journal, move_device};
+use super::{
+    DEFAULT_CANDIDATE_CAP, Failure, Operation, RelayDevice, Restored, Successor,
+    candidate_deadline, identity::Journal, move_device,
+};
 use crate::{DialOptions, session::NativeRoute, socket_util::connect_tcp};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer},
 };
-use spl_core::{ca, pairlink::v2::canonical_origin};
+use spl_core::{
+    ca,
+    pairlink::v2::{canonical_origin, is_valid_direct_route},
+};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use webpki::{RawPublicKeyEntity, aws_lc_rs::ECDSA_P256_SHA256 as ALG};
@@ -123,10 +129,7 @@ impl NativeMove<'_> {
                 move_device(stream, self.predecessor, self.operation, end).await
             }
             NativeRoute::Direct(ips, port) => {
-                if !(1..=4).contains(&ips.len())
-                    || *port == 0
-                    || ips.iter().any(|ip| !(1..224).contains(&ip.octets()[0]))
-                {
+                if !is_valid_direct_route(ips, *port) {
                     return Err(off);
                 }
                 let mut last = off;
@@ -135,18 +138,17 @@ impl NativeMove<'_> {
                         break;
                     }
                     let now = Instant::now();
-                    let left = u32::try_from(ips.len() - i).map_err(|_| last)?;
-                    let budget =
-                        (end.saturating_duration_since(now) / left).min(Duration::from_secs(5));
-                    if budget.is_zero() {
+                    let Some(until) =
+                        candidate_deadline(now, end, ips.len() - i, Some(DEFAULT_CANDIDATE_CAP))
+                    else {
                         break;
-                    }
+                    };
+                    let budget = until.saturating_duration_since(now);
                     let Ok(stream) = connect_tcp(&ip.to_string(), *port, budget, options).await
                     else {
                         continue;
                     };
-                    match move_device(stream, self.predecessor, self.operation, now + budget).await
-                    {
+                    match move_device(stream, self.predecessor, self.operation, until).await {
                         Err(Failure::Unavailable) => {}
                         Err(Failure::Uncertain) => last = Failure::Uncertain,
                         result => return result,

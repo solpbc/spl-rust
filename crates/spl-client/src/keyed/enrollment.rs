@@ -2,25 +2,16 @@
 // Copyright (c) 2026 sol pbc
 
 //! One restricted ceremony. No AUTH, ordinary requests or long-lived handle.
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use spl_core::{
     ca,
-    pairlink::v2::{self, RelayBundle, Route},
-    relay_window::jid_bytes_from_spki,
+    pairlink::v2::{self, Route},
 };
 use spl_transport::{
     DialOptions,
-    credential::generate_p256_csr,
-    keyed::{
-        Enrollment, Failure, PairingLeg, Unconfirmed, pair_direct_home,
-        pair_relay_home_with_options,
-    },
+    keyed::{DeviceInfo, Failure, enroll_invitation},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    time::Instant,
-};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Selects the platform hint and the native credential storage contract.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -82,78 +73,6 @@ pub enum Commit {
     Acknowledged,
 }
 
-fn bundle(record: &Unconfirmed, origin: &str) -> Option<(RelayBundle, [u8; 16], u64)> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let access = record.relay.as_ref()?;
-    let jid = jid_bytes_from_spki(&ca::extract_spki_der(&record.ca).ok()?).ok()?;
-    let bundle = RelayBundle::new(
-        origin,
-        jid,
-        access.bearer(origin, now)?,
-        access.expires(),
-        now,
-    )?;
-    Some((bundle, jid, now))
-}
-
-async fn issue<S: AsyncRead + AsyncWrite + Unpin>(
-    leg: PairingLeg<S>,
-    route: &Route,
-    label: &str,
-    platform: Platform,
-    deadline: Instant,
-    save: impl FnOnce(Stage<'_>) -> bool,
-) -> Result<(), Failure> {
-    let off = Failure::Unavailable;
-    let key = generate_p256_csr(label).map_err(|_| off)?;
-    let csr = STANDARD
-        .decode(
-            key.csr_pem
-                .lines()
-                .filter(|line| !line.starts_with('-'))
-                .collect::<String>(),
-        )
-        .map_err(|_| off)?;
-    let spki = key.public_key_spki_der.as_slice();
-    let device = Enrollment {
-        csr: &csr,
-        spki,
-        device_label: label,
-        platform: Some(platform.hint()),
-        client_label: None,
-    };
-    let stage = |record: Unconfirmed| async move {
-        let relay;
-        let bytes = match route {
-            Route::Direct { .. } => None,
-            Route::Relay(origin) => {
-                let Some((access, jid, now)) = bundle(&record, origin) else {
-                    return false;
-                };
-                relay = access;
-                let Some(bytes) = relay.wire(origin, jid, now) else {
-                    return false;
-                };
-                Some(bytes)
-            }
-        };
-        save(Stage {
-            jid: &record.jid,
-            handle: &record.id,
-            cid: ca::sha256(&record.leaf),
-            ca: &record.ca,
-            leaf: &record.leaf,
-            spki,
-            private_key: key.key_pem.as_bytes(),
-            device_key: &record.parents.dev,
-            move_key: (platform == Platform::Ios).then_some(&record.parents.mig),
-            route,
-            bundle: bytes,
-        })
-    };
-    leg.enroll(device, stage, deadline).await
-}
-
 /// Run on the calling native background thread with exclusive setup rights.
 /// The callback must check the same vacant revision and cancellation before
 /// writing. Return true only after durable staging. Network deadlines never
@@ -189,19 +108,30 @@ fn enroll_with_budget(
             resolver: crate::current_host_resolver(),
             ..DialOptions::default()
         };
+        let info = DeviceInfo {
+            device_label: label,
+            platform: Some(platform.hint()),
+            client_label: None,
+        };
+        let route = link.route();
         let result = crate::runtime().block_on(async {
             let until = Instant::now() + budget;
-            let route = link.route();
-            match route {
-                Route::Direct { .. } => {
-                    let leg = pair_direct_home(&link, until, &options).await?;
-                    issue(leg, route, label, platform, until, save).await
-                }
-                Route::Relay(_) => {
-                    let leg = pair_relay_home_with_options(&link, until, &options).await?;
-                    issue(leg, route, label, platform, until, save).await
-                }
-            }
+            enroll_invitation(&link, info, until, &options, |record, key, bundle| {
+                save(Stage {
+                    jid: &record.jid,
+                    handle: &record.id,
+                    cid: ca::sha256(&record.leaf),
+                    ca: &record.ca,
+                    leaf: &record.leaf,
+                    spki: key.public_key_spki_der.as_slice(),
+                    private_key: key.key_pem.as_bytes(),
+                    device_key: &record.parents.dev,
+                    move_key: (platform == Platform::Ios).then_some(&record.parents.mig),
+                    route,
+                    bundle,
+                })
+            })
+            .await
         });
         match result {
             Ok(()) => Commit::Acknowledged,

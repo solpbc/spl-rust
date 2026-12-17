@@ -8,8 +8,14 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use spl_core::{ca, generation::Parents, relay_window::canonical_spki};
+use spl_core::{
+    ca,
+    generation::Parents,
+    pairlink::v2::RelayBundle,
+    relay_window::{canonical_spki, jid_bytes_from_spki},
+};
 use std::sync::atomic::Ordering;
+use zeroize::Zeroizing;
 
 mod wire;
 
@@ -43,6 +49,24 @@ pub struct Unconfirmed {
     pub relay: Option<Access>,
 }
 
+impl Unconfirmed {
+    /// Encode this record's relay capability for `origin` at Unix timestamp
+    /// `now`, verifying that the bundle matches `origin` and the CA's journal ID.
+    pub fn relay_bundle_wire(&self, origin: &str, now: u64) -> Option<Zeroizing<Vec<u8>>> {
+        let access = self.relay.as_ref()?;
+        let spki = ca::extract_spki_der(&self.ca).ok()?;
+        let jid = jid_bytes_from_spki(&spki).ok()?;
+        let bundle = RelayBundle::new(
+            origin,
+            jid,
+            access.bearer(origin, now)?,
+            access.expires(),
+            now,
+        )?;
+        Some(Zeroizing::new(bundle.wire(origin, jid, now)?.to_vec()))
+    }
+}
+
 #[derive(Serialize)]
 struct Post<'a> {
     csr: String,
@@ -61,12 +85,7 @@ impl Enrollment<'_> {
         {
             return None;
         }
-        let mut csr = String::from("-----BEGIN CERTIFICATE REQUEST-----\n");
-        for line in STANDARD.encode(self.csr).as_bytes().chunks(64) {
-            csr.push_str(std::str::from_utf8(line).ok()?);
-            csr.push('\n');
-        }
-        csr.push_str("-----END CERTIFICATE REQUEST-----\n");
+        let csr = ca::encode_pem("CERTIFICATE REQUEST", self.csr);
         serde_json::to_vec(&Post {
             csr,
             device_label: self.device_label,

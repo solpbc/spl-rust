@@ -15,7 +15,8 @@ use std::time::Duration;
 use spl_core::bridge::BridgeNames;
 use spl_core::http;
 use spl_core::mux::PeerResetReason;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::client::{DialAttemptRecord, DialedCarrier, TransportClient};
@@ -575,12 +576,41 @@ pub use native::{NativeProof, NativeRoute, NativeSlot};
 
 enum Source {
     Legacy(Arc<TransportClient>),
-    Keyed(native::Owner),
+    Keyed(Box<native::Owner>),
+}
+
+struct EventQueue {
+    items: StdMutex<VecDeque<SessionEvent>>,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl EventQueue {
+    fn new() -> Self {
+        Self {
+            items: StdMutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+}
+
+/// Outcome of [`SplSession::wait_events`].
+///
+/// Continue calling while `!events.is_empty()` to drain trailing events after
+/// shutdown; stop without sleeping once `events.is_empty() && closed`.
+#[derive(Debug)]
+pub struct EventBatch {
+    /// Drained events in FIFO order (at most the requested `max`).
+    pub events: Vec<SessionEvent>,
+    /// `true` once [`SplSession::shutdown`] has closed the session and no new
+    /// events will be produced.
+    pub closed: bool,
 }
 
 struct SessionCarrierOpener {
     source: Source,
-    events: Arc<StdMutex<VecDeque<SessionEvent>>>,
+    events: Arc<EventQueue>,
     last_dial: Arc<StdMutex<LastDialState>>,
 }
 
@@ -650,14 +680,17 @@ impl CarrierOpener for SessionCarrierOpener {
     }
 }
 
-fn push_event(queue: &Arc<StdMutex<VecDeque<SessionEvent>>>, event: SessionEvent) {
+fn push_event(queue: &Arc<EventQueue>, event: SessionEvent) {
     let mut guard = queue
+        .items
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.len() >= MAX_QUEUED_EVENTS {
         guard.pop_front();
     }
     guard.push_back(event);
+    drop(guard);
+    queue.notify.notify_waiters();
 }
 
 /// Persistent client session shared by Android, macOS, and iOS adapters.
@@ -666,7 +699,7 @@ pub struct SplSession {
     carrier: Arc<MuxCarrier>,
     bridge: Mutex<Option<JournalBridgeHandle>>,
     bridge_port: Arc<std::sync::atomic::AtomicU16>,
-    events: Arc<StdMutex<VecDeque<SessionEvent>>>,
+    events: Arc<EventQueue>,
     last_dial: Arc<StdMutex<LastDialState>>,
     direct_verdict_timeout: Duration,
     relay_verdict_timeout: Duration,
@@ -683,7 +716,23 @@ impl SplSession {
     /// generation and must connect successfully before publishing a handle.
     pub fn new_keyed(id: [u8; 16], slot: Arc<dyn NativeSlot>, options: crate::DialOptions) -> Self {
         Self::with_source(
-            Source::Keyed(native::Owner::new(id, slot, options)),
+            Source::Keyed(Box::new(native::Owner::new(id, slot, options))),
+            SessionConfig::default(),
+        )
+    }
+
+    /// Create an exclusively keyed session seeded with a single already-loaded
+    /// [`NativeProof`] for the first dial attempt (avoiding a duplicate
+    /// [`NativeSlot::proof`] call). Subsequent reconnects reload via `slot`.
+    pub fn new_keyed_with_proof(
+        proof: NativeProof,
+        slot: Arc<dyn NativeSlot>,
+        options: crate::DialOptions,
+    ) -> Self {
+        Self::with_source(
+            Source::Keyed(Box::new(native::Owner::with_initial_proof(
+                proof, slot, options,
+            ))),
             SessionConfig::default(),
         )
     }
@@ -703,7 +752,7 @@ impl SplSession {
     }
 
     fn with_source(source: Source, config: SessionConfig) -> Self {
-        let events = Arc::new(StdMutex::new(VecDeque::new()));
+        let events = Arc::new(EventQueue::new());
         let last_dial = Arc::new(StdMutex::new(LastDialState::default()));
         let opener = Arc::new(SessionCarrierOpener {
             source,
@@ -1349,10 +1398,60 @@ impl SplSession {
     pub fn poll_events(&self, max: usize) -> Vec<SessionEvent> {
         let mut guard = self
             .events
+            .items
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let take = max.min(guard.len());
         guard.drain(..take).collect()
+    }
+
+    fn drain_events_batch(&self, max: usize) -> EventBatch {
+        // Read `closed` (Acquire) before draining `items` so any `push_event`
+        // sequenced-before `shutdown()`'s Release store is visible before
+        // returning `events: [], closed: true`.
+        let closed = self.events.closed.load(Ordering::Acquire);
+        let events = self.poll_events(max);
+        EventBatch { events, closed }
+    }
+
+    /// Wait up to `timeout` for up to `max` queued [`SessionEvent`]s, returning
+    /// immediately when events are already queued, when `max == 0` (without
+    /// draining), or once [`Self::shutdown`] has closed the session.
+    ///
+    /// Uses `checked_add` so large timeouts such as `Duration::MAX` or
+    /// `Duration::from_millis(u64::MAX)` wait unboundedly without overflowing.
+    /// Continue calling while `!batch.events.is_empty()`; stop without sleeping
+    /// once `batch.events.is_empty() && batch.closed`.
+    pub async fn wait_events(&self, max: usize, timeout: Duration) -> EventBatch {
+        if max == 0 {
+            return EventBatch {
+                events: Vec::new(),
+                closed: self.events.closed.load(Ordering::Acquire),
+            };
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            let notified = self.events.notify.notified();
+            tokio::pin!(notified);
+            // Register before reading `closed`/queue so concurrent push_event or
+            // shutdown cannot slip between the check and the await.
+            notified.as_mut().enable();
+            let batch = self.drain_events_batch(max);
+            if !batch.events.is_empty() || batch.closed {
+                return batch;
+            }
+            match deadline {
+                Some(end) => {
+                    let Some(remaining) = end.checked_duration_since(Instant::now()) else {
+                        return self.drain_events_batch(max);
+                    };
+                    if tokio::time::timeout(remaining, notified).await.is_err() {
+                        return self.drain_events_batch(max);
+                    }
+                }
+                None => notified.await,
+            }
+        }
     }
 
     /// Return a coherent status snapshot including persisted refusal state at `now_unix_ms`.
@@ -1395,6 +1494,8 @@ impl SplSession {
         }
         self.carrier.shutdown().await;
         let _ = self.stop_bridge().await;
+        self.events.closed.store(true, Ordering::Release);
+        self.events.notify.notify_waiters();
     }
 
     fn session_error_from_termination(&self, term: CarrierTermination) -> SessionError {
@@ -2846,5 +2947,140 @@ mod tests {
         assert!(saw_ok);
         carrier.shutdown().await;
         b_responder.abort();
+    }
+
+    struct NoopSlot;
+    impl NativeSlot for NoopSlot {
+        fn current(&self) -> bool {
+            false
+        }
+        fn proof(&self) -> Option<NativeProof> {
+            None
+        }
+        fn admitted(&self) -> bool {
+            false
+        }
+        fn revoked(&self) {}
+    }
+
+    #[tokio::test]
+    async fn wait_events_covers_zero_max_fifo_wake_overflow_timeout_and_shutdown() {
+        let session = Arc::new(SplSession::new_keyed(
+            [1; 16],
+            Arc::new(NoopSlot),
+            crate::DialOptions::default(),
+        ));
+
+        // Enqueue two distinct events.
+        push_event(
+            &session.events,
+            SessionEvent::PeerStreamReset {
+                stream_id: 1,
+                reason: PeerResetReason::InternalError,
+            },
+        );
+        push_event(
+            &session.events,
+            SessionEvent::PeerStreamReset {
+                stream_id: 2,
+                reason: PeerResetReason::InternalError,
+            },
+        );
+
+        // max == 0 returns empty immediately without draining.
+        let zero = session.wait_events(0, Duration::from_secs(5)).await;
+        assert!(zero.events.is_empty());
+        assert!(!zero.closed);
+
+        // max < queued.len() preserves FIFO remainder.
+        let first = session.wait_events(1, Duration::from_secs(5)).await;
+        assert!(!first.closed);
+        assert!(matches!(
+            first.events.as_slice(),
+            [SessionEvent::PeerStreamReset { stream_id: 1, .. }]
+        ));
+        let second = session.wait_events(4, Duration::from_secs(5)).await;
+        assert!(matches!(
+            second.events.as_slice(),
+            [SessionEvent::PeerStreamReset { stream_id: 2, .. }]
+        ));
+
+        // Timeout returns empty with closed == false.
+        let timed = session.wait_events(4, Duration::from_millis(20)).await;
+        assert!(timed.events.is_empty());
+        assert!(!timed.closed);
+
+        // Concurrent push wakes waiter well before the 5 s timeout.
+        let started = Instant::now();
+        let pusher = session.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            push_event(
+                &pusher.events,
+                SessionEvent::PeerStreamReset {
+                    stream_id: 3,
+                    reason: PeerResetReason::InternalError,
+                },
+            );
+        });
+        let woken = session.wait_events(4, Duration::from_secs(5)).await;
+        handle.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(
+            woken.events.as_slice(),
+            [SessionEvent::PeerStreamReset { stream_id: 3, .. }]
+        ));
+
+        // Trailing event queued right before shutdown must be drained before
+        // the terminal empty `closed: true` batch.
+        let started = Instant::now();
+        let closer = session.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            push_event(
+                &closer.events,
+                SessionEvent::PeerStreamReset {
+                    stream_id: 4,
+                    reason: PeerResetReason::InternalError,
+                },
+            );
+            closer.shutdown().await;
+        });
+        let first_after = session.wait_events(4, Duration::MAX).await;
+        handle.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(
+            first_after.events.as_slice(),
+            [SessionEvent::PeerStreamReset { stream_id: 4, .. }]
+        ));
+
+        // Post-shutdown drained call returns immediately with closed == true.
+        let started = Instant::now();
+        let again = session.wait_events(4, Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(again.events.is_empty());
+        assert!(again.closed);
+    }
+
+    #[tokio::test]
+    async fn wait_events_drains_queued_event_before_terminal_closed() {
+        let s2 = SplSession::new_keyed([2; 16], Arc::new(NoopSlot), crate::DialOptions::default());
+        push_event(
+            &s2.events,
+            SessionEvent::PeerStreamReset {
+                stream_id: 5,
+                reason: PeerResetReason::InternalError,
+            },
+        );
+        s2.shutdown().await;
+        let drained = s2.wait_events(4, Duration::MAX).await;
+        assert!(drained.closed);
+        assert!(matches!(
+            drained.events.as_slice(),
+            [SessionEvent::PeerStreamReset { stream_id: 5, .. }]
+        ));
+        let done = s2.wait_events(4, Duration::MAX).await;
+        assert!(done.closed);
+        assert!(done.events.is_empty());
     }
 }

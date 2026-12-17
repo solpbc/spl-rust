@@ -3,7 +3,11 @@
 
 //! SPL/2 traffic and phone move over one new inner connection (proto/spl2.md, Transport
 //! and Device and home proof). A transport certificate cannot authorize HTTP.
-use crate::connection::{RefusalNaming, run_request_over_stream_with_options};
+use crate::{
+    DialOptions,
+    connection::{RefusalNaming, run_request_over_stream_with_options},
+    socket_util::connect_tcp,
+};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error, ProtocolVersion, SignatureScheme,
     client::{
@@ -19,11 +23,16 @@ use rustls::{
 use spl_core::{
     ca,
     http::HttpResponse,
+    pairlink::v2::is_valid_direct_route,
     proof::{Outcome, Pending, ProofKind},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -114,6 +123,7 @@ fn connector() -> Result<TlsConnector, Failure> {
 }
 
 /// A single approved traffic generation. Never log the handle or parent.
+#[derive(Clone, Copy)]
 pub struct Generation<'a> {
     /// The selected handle.
     pub id: [u8; 16],
@@ -134,6 +144,7 @@ pub enum Failure {
 }
 
 /// A framed HTTP request that may only be sent after traffic admission.
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// HTTP method.
     pub method: &'a str,
@@ -145,6 +156,149 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+/// Default per-candidate direct-dial cap used for pairing, move, and native
+/// session carrier opens.
+pub const DEFAULT_CANDIDATE_CAP: Duration = Duration::from_secs(5);
+
+/// Overall deadline and optional per-candidate direct-dial cap for multi-candidate
+/// route helpers ([`Carriers::dial_route`] and [`request_route`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RouteBudget {
+    /// Absolute deadline covering the entire operation.
+    pub deadline: Instant,
+    /// Optional cap applied to each individual direct IPv4 candidate share.
+    /// Leave `None` to divide the remaining budget evenly with no per-candidate cap.
+    pub candidate_cap: Option<Duration>,
+}
+
+impl RouteBudget {
+    /// Construct a budget that divides remaining time evenly with no per-candidate cap.
+    pub const fn uncapped(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            candidate_cap: None,
+        }
+    }
+
+    /// Construct a budget capping each direct candidate share at `cap`.
+    pub const fn capped(deadline: Instant, cap: Duration) -> Self {
+        Self {
+            deadline,
+            candidate_cap: Some(cap),
+        }
+    }
+}
+
+/// Compute the deadline for the next direct candidate given `remaining`
+/// candidates left to try. Returns `None` when `remaining == 0`, the deadline
+/// has passed, or the resulting share truncates to zero (including `cap == Some(ZERO)`).
+pub fn candidate_deadline(
+    now: Instant,
+    deadline: Instant,
+    remaining: usize,
+    cap: Option<Duration>,
+) -> Option<Instant> {
+    let left = u32::try_from(remaining).ok()?;
+    if left == 0 {
+        return None;
+    }
+    let mut share = deadline.saturating_duration_since(now) / left;
+    if let Some(limit) = cap {
+        share = share.min(limit);
+    }
+    (!share.is_zero()).then(|| now + share)
+}
+
+/// Borrowed SPL/2 route target (ordered direct IPv4 candidates or hosted relay).
+#[derive(Clone, Copy)]
+pub enum DialRoute<'a> {
+    /// One to four ordered direct IPv4 candidates sharing a nonzero port.
+    Direct(&'a [Ipv4Addr], u16),
+    /// Saved canonical relay origin, journal ID, and access bundle.
+    Relay(RelayDevice<'a>),
+}
+
+/// Execute one framed HTTP request over a direct candidate list or hosted relay
+/// route, calling [`request_after_admission`] on the selected leg.
+///
+/// Checks `is_active()` before and after establishing the underlying transport
+/// leg. Preserves `Ok`, [`Failure::Uncertain`], and [`Failure::Revoked`]
+/// verbatim (never downgrading `Ok` or `Failure::Uncertain` to
+/// `Failure::Unavailable`). Stops immediately once `confirm` has been invoked
+/// without attempting further candidates.
+///
+/// # Errors
+///
+/// Returns [`Failure::Revoked`] for a verified revocation verdict,
+/// [`Failure::Uncertain`] when request bytes may have reached the journal, or
+/// [`Failure::Unavailable`] when no candidate could be admitted or `is_active()`
+/// returned `false`.
+pub async fn request_route<F: Future<Output = bool>>(
+    route: DialRoute<'_>,
+    generation: Generation<'_>,
+    req: Request<'_>,
+    budget: RouteBudget,
+    options: &DialOptions,
+    mut is_active: impl FnMut() -> bool,
+    mut confirm: impl FnMut([u8; 16]) -> F,
+) -> Result<HttpResponse, Failure> {
+    match route {
+        DialRoute::Direct(addresses, port) => {
+            if !is_valid_direct_route(addresses, port) {
+                return Err(Failure::Unavailable);
+            }
+            for (index, address) in addresses.iter().enumerate() {
+                if !is_active() {
+                    return Err(Failure::Unavailable);
+                }
+                let now = Instant::now();
+                let Some(until) = candidate_deadline(
+                    now,
+                    budget.deadline,
+                    addresses.len() - index,
+                    budget.candidate_cap,
+                ) else {
+                    break;
+                };
+                let share = until.saturating_duration_since(now);
+                let Ok(stream) = connect_tcp(&address.to_string(), port, share, options).await
+                else {
+                    continue;
+                };
+                if !is_active() {
+                    return Err(Failure::Unavailable);
+                }
+                let mut confirm_called = false;
+                let result = request_after_admission(stream, generation, req, until, |id| {
+                    confirm_called = true;
+                    confirm(id)
+                })
+                .await;
+                if confirm_called {
+                    return result;
+                }
+                match result {
+                    Err(Failure::Unavailable) => {}
+                    other => return other,
+                }
+            }
+            Err(Failure::Unavailable)
+        }
+        DialRoute::Relay(device) => {
+            if !is_active() || Instant::now() >= budget.deadline {
+                return Err(Failure::Unavailable);
+            }
+            let connect = device.connect_with_options(options.clone());
+            let stream =
+                bounded(Box::pin(connect), budget.deadline, &AtomicBool::new(false)).await?;
+            if !is_active() {
+                return Err(Failure::Unavailable);
+            }
+            request_after_admission(stream, generation, req, budget.deadline, confirm).await
+        }
+    }
+}
+
 mod carriers;
 pub use carriers::{CarrierRoute, Carriers};
 mod hosted;
@@ -152,11 +306,15 @@ mod identity;
 pub use hosted::{RelayDevice, pair_relay_home, pair_relay_home_with_options};
 pub use identity::staged_mark;
 mod pairing;
-pub use pairing::{Enrollment, PairingLeg, Unconfirmed, pair_direct_home, pair_home};
+pub use pairing::{
+    DeviceInfo, Enrollment, PairingLeg, Unconfirmed, enroll_invitation, enroll_leg,
+    pair_direct_home, pair_home,
+};
 mod native_move;
 pub use native_move::NativeMove;
 mod movement;
 pub use movement::{Operation, Restored, Successor, move_device};
+pub mod record;
 
 async fn inner<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,

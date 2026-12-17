@@ -4,8 +4,14 @@
 //! Persistent mux connections for one SPL/2 traffic generation.
 //! See proto/spl2.md, Device and home proof.
 
-use super::{Failure, Generation, RelayDevice, admit_traffic};
-use crate::client::{CarrierIo, DialedCarrier};
+use super::{
+    DialRoute, Failure, Generation, RelayDevice, RouteBudget, admit_traffic, candidate_deadline,
+};
+use crate::{
+    SelectedPath,
+    client::{CarrierIo, DialedCarrier},
+};
+use spl_core::pairlink::{is_allowed_direct_ipv4, v2::is_valid_direct_route};
 use std::{
     collections::HashMap,
     io,
@@ -120,7 +126,7 @@ impl Carriers {
         let options = self.options.clone();
         let connect: Dial = match route {
             CarrierRoute::Direct(addr) => Box::pin(async move {
-                if addr.port() == 0 || !(1..224).contains(&addr.ip().octets()[0]) {
+                if addr.port() == 0 || !is_allowed_direct_ipv4(&addr.ip().octets()) {
                     return Err(Failure::Unavailable);
                 }
                 if let Some(options) = options {
@@ -147,6 +153,84 @@ impl Carriers {
         };
         self.open(connect, relay, generation, deadline, confirm)
             .await
+    }
+
+    /// Dial a direct candidate list (in order, splitting `budget`) or a hosted
+    /// relay route using [`Self::request_after_admission`].
+    ///
+    /// Calls `is_active()` before every candidate (including candidate 0 and
+    /// relay). Stops immediately on `Ok`, on a matching [`Failure::Revoked`],
+    /// once `confirm` has been invoked (without dialing further candidates),
+    /// when `is_active()` returns `false`, or when this set is retired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failure::Revoked`] only for a matching authenticated
+    /// revocation verdict; otherwise returns [`Failure::Unavailable`].
+    pub async fn dial_route<F: Future<Output = bool>>(
+        &self,
+        route: DialRoute<'_>,
+        generation: Generation<'_>,
+        budget: RouteBudget,
+        mut is_active: impl FnMut() -> bool,
+        mut confirm: impl FnMut([u8; 16]) -> F,
+    ) -> Result<(DialedCarrier, SelectedPath), Failure> {
+        match route {
+            DialRoute::Direct(addresses, port) => {
+                if !is_valid_direct_route(addresses, port) {
+                    return Err(Failure::Unavailable);
+                }
+                for (index, address) in addresses.iter().enumerate() {
+                    if *self.retired.borrow() || !is_active() {
+                        break;
+                    }
+                    let now = Instant::now();
+                    let Some(until) = candidate_deadline(
+                        now,
+                        budget.deadline,
+                        addresses.len() - index,
+                        budget.candidate_cap,
+                    ) else {
+                        break;
+                    };
+                    let mut confirm_called = false;
+                    let result = self
+                        .request_after_admission(
+                            CarrierRoute::Direct(SocketAddrV4::new(*address, port)),
+                            generation,
+                            until,
+                            |id| {
+                                confirm_called = true;
+                                confirm(id)
+                            },
+                        )
+                        .await;
+                    match result {
+                        Ok(carrier) => return Ok((carrier, SelectedPath::Direct)),
+                        Err(Failure::Revoked(id)) if id == self.id => {
+                            return Err(Failure::Revoked(id));
+                        }
+                        Err(Failure::Unavailable) if !confirm_called => {}
+                        Err(_) => return Err(Failure::Unavailable),
+                    }
+                }
+                Err(Failure::Unavailable)
+            }
+            DialRoute::Relay(device) => {
+                if *self.retired.borrow() || !is_active() {
+                    return Err(Failure::Unavailable);
+                }
+                let carrier = self
+                    .request_after_admission(
+                        CarrierRoute::Relay(device),
+                        generation,
+                        budget.deadline,
+                        confirm,
+                    )
+                    .await?;
+                Ok((carrier, SelectedPath::Relay))
+            }
+        }
     }
 
     pub(super) async fn open<F: Future<Output = bool>>(

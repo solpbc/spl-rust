@@ -685,3 +685,450 @@ pub(super) fn relay_bundle(jid: &str, origin: &str) -> Vec<u8> {
     wire.extend(5_000_000_000u64.to_be_bytes());
     wire
 }
+
+#[test]
+fn candidate_deadline_splits_caps_and_rejects_zero() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(20);
+    assert_eq!(
+        candidate_deadline(now, deadline, 2, Some(DEFAULT_CANDIDATE_CAP)),
+        Some(now + Duration::from_secs(5))
+    );
+    assert_eq!(
+        candidate_deadline(now, deadline, 2, None),
+        Some(now + Duration::from_secs(10))
+    );
+    assert_eq!(candidate_deadline(now, deadline, 1, None), Some(deadline));
+    assert_eq!(candidate_deadline(now, deadline, 0, None), None);
+    assert_eq!(
+        candidate_deadline(now, deadline, 1, Some(Duration::ZERO)),
+        None
+    );
+    assert_eq!(
+        candidate_deadline(now, now + Duration::from_nanos(1), 4, None),
+        None
+    );
+    assert_eq!(candidate_deadline(deadline, now, 1, None), None);
+}
+
+fn record_fixture(origin: &str) -> (Vec<u8>, impl Fn(bool) -> Unconfirmed) {
+    use spl_core::{
+        generation::Parents,
+        pairlink::v2::{Access, Route},
+        relay_window::jid_from_spki,
+    };
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = CertificateParams::default().self_signed(&ca_key).unwrap();
+    let jid = jid_from_spki(&ca_key.public_key_der()).unwrap();
+    let dev_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::default()
+        .signed_by(&dev_key, &ca, &ca_key)
+        .unwrap();
+    let bundle_wire = relay_bundle(&jid, origin);
+    let ca_der = ca.der().to_vec();
+    let leaf_der = leaf.der().to_vec();
+    let origin = origin.to_owned();
+    let wire_copy = bundle_wire.clone();
+    let make = move |with_relay: bool| Unconfirmed {
+        jid: jid.clone(),
+        id: ID,
+        ca: ca_der.clone(),
+        leaf: leaf_der.clone(),
+        parents: Parents {
+            dev: DEV,
+            mig: [0xee; 32],
+        },
+        relay: with_relay
+            .then(|| Access::decode(&wire_copy, &Route::Relay(origin.clone()), &jid, 100).unwrap()),
+    };
+    (bundle_wire, make)
+}
+
+#[test]
+fn record_from_unconfirmed_direct_serde_and_bundle_wire() {
+    use record::Direct;
+    use spl_core::pairlink::v2::Route;
+    use zeroize::Zeroizing;
+
+    let origin = "https://relay.example";
+    let (bundle_wire, make_unconfirmed) = record_fixture(origin);
+
+    // Unconfirmed::relay_bundle_wire
+    assert!(
+        make_unconfirmed(false)
+            .relay_bundle_wire(origin, 100)
+            .is_none()
+    );
+    let encoded = make_unconfirmed(true)
+        .relay_bundle_wire(origin, 100)
+        .unwrap();
+    assert_eq!(encoded.as_slice(), bundle_wire.as_slice());
+    assert!(
+        make_unconfirmed(true)
+            .relay_bundle_wire("https://other.example", 100)
+            .is_none()
+    );
+    assert!(
+        make_unconfirmed(true)
+            .relay_bundle_wire(origin, 5_000_000_000)
+            .is_none()
+    );
+
+    let key_bytes = vec![0x42; 32];
+    let direct_route = Route::Direct {
+        addresses: vec![Ipv4Addr::new(10, 0, 0, 1)],
+        port: 7657,
+    };
+    let direct = Direct::from_unconfirmed(
+        make_unconfirmed(false),
+        &direct_route,
+        Zeroizing::new(key_bytes.clone()),
+        false,
+        100,
+    )
+    .unwrap();
+    assert!(direct.valid());
+    let json = serde_json::to_value(&direct).unwrap();
+    assert!(json.get("hosted").is_none());
+    assert!(json.get("local").is_none());
+    assert!(json.get("migration").is_none());
+    let json_text = serde_json::to_string(&direct).unwrap();
+    assert!(!json_text.contains("238,238,238"));
+    let mut with_migration = json.clone();
+    with_migration
+        .as_object_mut()
+        .unwrap()
+        .insert("migration".into(), serde_json::json!(vec![0u8; 32]));
+    assert!(serde_json::from_value::<Direct>(with_migration).is_err());
+}
+
+#[test]
+fn record_local_constraints_and_debug_redaction() {
+    use record::Direct;
+    use spl_core::pairlink::v2::Route;
+    use zeroize::Zeroizing;
+
+    let origin = "https://relay.example";
+    let (bundle_wire, make_unconfirmed) = record_fixture(origin);
+    let key_bytes = vec![0x42; 32];
+    let direct_route = Route::Direct {
+        addresses: vec![Ipv4Addr::new(10, 0, 0, 1)],
+        port: 7657,
+    };
+
+    // Local direct accepts 127.0.0.1 and rejects 127.0.0.2 and Relay.
+    let local_route = Route::Direct {
+        addresses: vec![Ipv4Addr::LOCALHOST],
+        port: 7657,
+    };
+    assert!(
+        Direct::from_unconfirmed(
+            make_unconfirmed(false),
+            &local_route,
+            Zeroizing::new(key_bytes.clone()),
+            true,
+            100,
+        )
+        .is_some_and(|d| d.local && d.valid())
+    );
+    assert!(
+        Direct::from_unconfirmed(
+            make_unconfirmed(false),
+            &Route::Direct {
+                addresses: vec![Ipv4Addr::new(127, 0, 0, 2)],
+                port: 7657,
+            },
+            Zeroizing::new(key_bytes.clone()),
+            true,
+            100,
+        )
+        .is_none()
+    );
+    assert!(
+        Direct::from_unconfirmed(
+            make_unconfirmed(true),
+            &Route::Relay(origin.into()),
+            Zeroizing::new(key_bytes.clone()),
+            true,
+            100,
+        )
+        .is_none()
+    );
+    // Rejects unexpected relay bundle on direct route and empty private key.
+    assert!(
+        Direct::from_unconfirmed(
+            make_unconfirmed(true),
+            &direct_route,
+            Zeroizing::new(key_bytes.clone()),
+            false,
+            100,
+        )
+        .is_none()
+    );
+    assert!(
+        Direct::from_unconfirmed(
+            make_unconfirmed(false),
+            &direct_route,
+            Zeroizing::new(Vec::new()),
+            false,
+            100,
+        )
+        .is_none()
+    );
+
+    // Relay record & Debug redaction.
+    let hosted = Direct::from_unconfirmed(
+        make_unconfirmed(true),
+        &Route::Relay(origin.into()),
+        Zeroizing::new(key_bytes),
+        false,
+        100,
+    )
+    .unwrap();
+    assert!(hosted.valid());
+    let dbg_hosted = format!("{:?}", hosted.hosted.as_ref().unwrap());
+    assert!(dbg_hosted.contains("<redacted>"));
+    assert!(!dbg_hosted.contains(&format!("{bundle_wire:?}")));
+    let dbg_direct = format!("{hosted:?}");
+    assert!(dbg_direct.contains("private_key: \"<redacted>\""));
+    assert!(dbg_direct.contains("device: \"<redacted>\""));
+    assert!(!dbg_direct.contains(&format!("{DEV:?}")));
+    assert!(!dbg_direct.contains("66, 66, 66"));
+}
+
+#[test]
+fn record_state_transitions_match_contract() {
+    use record::{Action, State, Transition};
+
+    let all_states = [State::Unconfirmed, State::Approved, State::Confirmed];
+    let all_actions = [
+        Action::Approve,
+        Action::Mismatch,
+        Action::Abandon,
+        Action::TrafficOk,
+        Action::Revoked,
+    ];
+    for state in all_states {
+        for action in all_actions {
+            let expected = match (state, action) {
+                (State::Unconfirmed, Action::Approve) => Some(Transition::Next(State::Approved)),
+                (State::Approved, Action::TrafficOk) => Some(Transition::Next(State::Confirmed)),
+                (State::Unconfirmed, Action::Mismatch)
+                | (State::Approved | State::Confirmed, Action::Revoked)
+                | (State::Unconfirmed | State::Approved, Action::Abandon) => {
+                    Some(Transition::Vacant)
+                }
+                _ => None,
+            };
+            assert_eq!(state.apply(action), expected);
+        }
+    }
+}
+
+struct MapResolver {
+    a: std::net::SocketAddr,
+    b: std::net::SocketAddr,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::HostResolver for MapResolver {
+    fn resolve(&self, host: &str, _port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        Ok(vec![if host == "10.0.0.1" { self.a } else { self.b }])
+    }
+}
+
+#[tokio::test]
+async fn request_route_preserves_uncertain_and_stops_after_confirm_reject() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    let generation = Generation {
+        id: ID,
+        device: &DEV,
+    };
+    let req = Request {
+        method: "GET",
+        path: "/who",
+        headers: &[],
+        body: &[],
+    };
+    let ips = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
+
+    // 1. request_route preserves Failure::Uncertain after confirm without dialing candidate 1.
+    let la = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let lb = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let resolver = Arc::new(MapResolver {
+        a: la.local_addr().unwrap(),
+        b: lb.local_addr().unwrap(),
+        count: AtomicUsize::new(0),
+    });
+    let opts = DialOptions {
+        resolver: Some(resolver.clone()),
+        ..DialOptions::default()
+    };
+    let srv = async {
+        let (mut tls, auth) = receive_kind(la.accept().await.unwrap().0, ProofKind::Traffic).await;
+        tls.write_all(&approve(auth)).await.unwrap();
+        tls.flush().await.unwrap();
+        // Wait for at least one application byte, then drop before responding.
+        let mut buf = [0u8; 16];
+        let n = tls.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        drop(tls);
+    };
+    let cli = request_route(
+        DialRoute::Direct(&ips, 7657),
+        generation,
+        req,
+        RouteBudget::uncapped(Instant::now() + LIMIT),
+        &opts,
+        || true,
+        |_| std::future::ready(true),
+    );
+    let (res, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(cli, srv) })
+        .await
+        .unwrap();
+    assert!(matches!(res, Err(Failure::Uncertain)));
+    assert_eq!(resolver.count.load(Ordering::Acquire), 1);
+
+    // 2. request_route stops immediately when confirm rejects (never dials candidate 1).
+    let resolver = Arc::new(MapResolver {
+        a: la.local_addr().unwrap(),
+        b: lb.local_addr().unwrap(),
+        count: AtomicUsize::new(0),
+    });
+    let opts = DialOptions {
+        resolver: Some(resolver.clone()),
+        ..DialOptions::default()
+    };
+    let srv = async {
+        let (mut tls, auth) = receive_kind(la.accept().await.unwrap().0, ProofKind::Traffic).await;
+        tls.write_all(&approve(auth)).await.unwrap();
+        tls.flush().await.unwrap();
+        closed(&mut tls).await;
+    };
+    let cli = request_route(
+        DialRoute::Direct(&ips, 7657),
+        generation,
+        req,
+        RouteBudget::uncapped(Instant::now() + LIMIT),
+        &opts,
+        || true,
+        |_| std::future::ready(false),
+    );
+    let (res, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(cli, srv) })
+        .await
+        .unwrap();
+    assert!(matches!(res, Err(Failure::Unavailable)));
+    assert_eq!(resolver.count.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn dial_route_stop_rules_and_fallback() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    let generation = Generation {
+        id: ID,
+        device: &DEV,
+    };
+    let ips = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
+    let la = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let lb = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+
+    // 3. Carriers::dial_route stops on !is_active, on Revoked, and falls back to candidate 1.
+    let resolver = Arc::new(MapResolver {
+        a: la.local_addr().unwrap(),
+        b: lb.local_addr().unwrap(),
+        count: AtomicUsize::new(0),
+    });
+    let carriers = Carriers::native(
+        ID,
+        DialOptions {
+            resolver: Some(resolver.clone()),
+            ..DialOptions::default()
+        },
+    );
+    assert!(matches!(
+        carriers
+            .dial_route(
+                DialRoute::Direct(&ips, 7657),
+                generation,
+                RouteBudget::capped(Instant::now() + LIMIT, DEFAULT_CANDIDATE_CAP),
+                || false,
+                |_| std::future::ready(true),
+            )
+            .await,
+        Err(Failure::Unavailable)
+    ));
+    assert_eq!(resolver.count.load(Ordering::Acquire), 0);
+
+    let srv = async {
+        let (mut tls, auth) = receive_kind(la.accept().await.unwrap().0, ProofKind::Traffic).await;
+        let tomb = Tombstone::derive(&DEV, &[0; 32]).unwrap();
+        let Ok(Verified::Revoked(wire)) = auth.verify(Lookup::Retired(ID, &tomb)) else {
+            panic!()
+        };
+        tls.write_all(&wire).await.unwrap();
+        tls.flush().await.unwrap();
+        closed(&mut tls).await;
+    };
+    let cli = carriers.dial_route(
+        DialRoute::Direct(&ips, 7657),
+        generation,
+        RouteBudget::capped(Instant::now() + LIMIT, DEFAULT_CANDIDATE_CAP),
+        || true,
+        |_| std::future::ready(true),
+    );
+    let (res, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(cli, srv) })
+        .await
+        .unwrap();
+    assert!(matches!(res, Err(Failure::Revoked(id)) if id == ID));
+    assert_eq!(resolver.count.load(Ordering::Acquire), 1);
+
+    // Fallback from failed candidate 0 (closed port) to candidate 1 (live).
+    let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let resolver = Arc::new(MapResolver {
+        a: dead_addr,
+        b: lb.local_addr().unwrap(),
+        count: AtomicUsize::new(0),
+    });
+    let carriers = Carriers::native(
+        ID,
+        DialOptions {
+            resolver: Some(resolver.clone()),
+            ..DialOptions::default()
+        },
+    );
+    let srv = async {
+        let (mut tls, auth) = receive_kind(lb.accept().await.unwrap().0, ProofKind::Traffic).await;
+        tls.write_all(&approve(auth)).await.unwrap();
+        tls.flush().await.unwrap();
+        closed(&mut tls).await;
+    };
+    let cli = async {
+        let res = carriers
+            .dial_route(
+                DialRoute::Direct(&ips, 7657),
+                generation,
+                RouteBudget::capped(Instant::now() + LIMIT, DEFAULT_CANDIDATE_CAP),
+                || true,
+                |_| std::future::ready(true),
+            )
+            .await;
+        let path = res.map(|(carrier, path)| {
+            drop(carrier);
+            path
+        });
+        carriers.retire();
+        path
+    };
+    let (res, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(cli, srv) })
+        .await
+        .unwrap();
+    assert!(matches!(res, Ok(crate::SelectedPath::Direct)));
+    assert_eq!(resolver.count.load(Ordering::Acquire), 2);
+}

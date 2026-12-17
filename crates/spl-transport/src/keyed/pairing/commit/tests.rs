@@ -276,3 +276,78 @@ async fn same_leg_stages_both_parents_before_commit_and_retains_on_lost_ack() {
         exercise(case).await;
     }
 }
+
+#[tokio::test]
+async fn enroll_leg_skips_persist_and_commit_when_relay_bundle_fails() {
+    use super::super::{DeviceInfo, enroll_leg};
+    use spl_core::pairlink::v2::Route;
+    use std::sync::atomic::AtomicUsize;
+
+    let (a, b) = duplex(65536);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let link_text = encode(&direct(), W, &KEY).unwrap();
+    let link = parse(link_text.expose()).unwrap();
+    let persist_calls = Arc::new(AtomicUsize::new(0));
+    let persist_seen = persist_calls.clone();
+    let client_task = tokio::spawn(async move {
+        let leg = pair_home(a, &link, deadline).await.ok().unwrap();
+        let wrong_relay = Route::Relay("https://other.example".into());
+        let info = DeviceInfo {
+            device_label: "Desk",
+            platform: Some("linux"),
+            client_label: Some("Test"),
+        };
+        enroll_leg(leg, &wrong_relay, info, deadline, |_, _, _| {
+            persist_seen.fetch_add(1, Ordering::AcqRel);
+            true
+        })
+        .await
+    });
+
+    let SelectedTls::Pair(leg) = InnerTls::new()
+        .unwrap()
+        .select(b, || None, deadline)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let window = Window::open(Version::Direct, W, Secret::new(KEY));
+    let key = KeyPair::generate().unwrap();
+    let signer = JournalSigner::new(PrivatePkcs8KeyDer::from(key.serialize_der()).into()).unwrap();
+    let ca = CertificateParams::default().self_signed(&key).unwrap();
+    let jid = jid_from_spki(&key.public_key_der()).unwrap();
+    // Supply a valid bundle for https://relay.example (mismatched with https://other.example).
+    let access = crate::keyed::tests::relay_bundle(&jid, "https://relay.example");
+    let pair = window
+        .direct(leg)
+        .unwrap()
+        .begin(&signer, ID, ca.der(), &access)
+        .await
+        .unwrap();
+    let (csr, issuance) = pair.request(read_issuance).await.unwrap();
+    let (leaf, response) = issue(&csr, &ca, &key, "ok");
+    let commit = issuance
+        .issued(
+            jid_bytes_from_spki(&key.public_key_der()).unwrap(),
+            &csr,
+            &leaf,
+            &response,
+        )
+        .await
+        .unwrap();
+    let saw_commit_bytes = AtomicBool::new(false);
+    let commit_res = commit
+        .request(|_wire| {
+            saw_commit_bytes.store(true, Ordering::Release);
+            Ok(None)
+        })
+        .await;
+    assert!(commit_res.is_err());
+    assert!(!saw_commit_bytes.load(Ordering::Acquire));
+    assert!(matches!(
+        client_task.await.unwrap(),
+        Err(Failure::Unavailable)
+    ));
+    assert_eq!(persist_calls.load(Ordering::Acquire), 0);
+}

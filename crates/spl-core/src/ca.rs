@@ -121,6 +121,30 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// Encode `der` bytes as standard 64-character-wrapped PEM with `label`.
+pub fn encode_pem(label: &str, der: &[u8]) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let encoded = STANDARD.encode(der);
+    let mut pem = String::with_capacity(label.len() * 2 + encoded.len() + encoded.len() / 64 + 34);
+    pem.push_str("-----BEGIN ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    let mut rest = encoded.as_str();
+    while let Some((head, tail)) = rest.split_at_checked(64) {
+        pem.push_str(head);
+        pem.push('\n');
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        pem.push_str(rest);
+        pem.push('\n');
+    }
+    pem.push_str("-----END ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    pem
+}
+
 /// Extract the complete `SubjectPublicKeyInfo` DER element from an X.509
 /// certificate DER blob.
 ///
@@ -471,5 +495,38 @@ mod tests {
         ] {
             assert_eq!(extract_tbs_and_signature(cert), Err(CaError::MalformedDer));
         }
+    }
+
+    #[test]
+    fn encode_pem_wraps_at_64_chars_without_blank_lines() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        assert_eq!(
+            encode_pem("CERTIFICATE", b""),
+            "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(
+            encode_pem("CERTIFICATE", b"abc"),
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+        );
+        // 48 raw bytes == exactly 64 base64 characters (no trailing blank line).
+        let exact = [0x5au8; 48];
+        let exact_b64 = STANDARD.encode(exact);
+        assert_eq!(exact_b64.len(), 64);
+        assert_eq!(
+            encode_pem("CERTIFICATE", &exact),
+            format!("-----BEGIN CERTIFICATE-----\n{exact_b64}\n-----END CERTIFICATE-----\n")
+        );
+        // 49 raw bytes == 68 base64 characters (64 + 4).
+        let over = [0x5au8; 49];
+        let over_b64 = STANDARD.encode(over);
+        assert_eq!(over_b64.len(), 68);
+        assert_eq!(
+            encode_pem("CERTIFICATE REQUEST", &over),
+            format!(
+                "-----BEGIN CERTIFICATE REQUEST-----\n{}\n{}\n-----END CERTIFICATE REQUEST-----\n",
+                &over_b64[..64],
+                &over_b64[64..]
+            )
+        );
     }
 }

@@ -166,10 +166,6 @@ pub(crate) fn uuid_string(raw: &[u8]) -> String {
     )
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "borrowing keeps address admission consistent with parsed wire slices"
-)]
 // Not restricted to private/CGNAT/loopback ranges: a direct pair link's trust
 // anchor is the embedded CA-fingerprint pin, checked at TLS handshake time,
 // not the network locality of the address it dials. A public IPv4 is exactly
@@ -179,7 +175,10 @@ pub(crate) fn uuid_string(raw: &[u8]) -> String {
 // (`224.0.0.0/3`, multicast plus the reserved class-E block, which also
 // covers the broadcast address) is never a unicast home address. The
 // private/LAN-only restriction was removed 2026-09-18.
-fn is_allowed_direct_ipv4(octets: &[u8; 4]) -> bool {
+/// Return whether an IPv4 address is eligible as a direct-pairing or direct-dial
+/// candidate. Rejects `0.0.0.0/8` (unspecified) and `224.0.0.0/3` (multicast and
+/// reserved class-E, including broadcast).
+pub fn is_allowed_direct_ipv4(octets: &[u8; 4]) -> bool {
     octets[0] != 0 && octets[0] < 224
 }
 

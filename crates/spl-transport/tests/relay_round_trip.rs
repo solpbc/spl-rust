@@ -4649,6 +4649,7 @@ struct AcceptedRelayedHome {
 struct HomeRelayServer {
     origin: String,
     ws_dials: Arc<AtomicUsize>,
+    first_accept: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     accepted: tokio::sync::mpsc::UnboundedReceiver<AcceptedRelayedHome>,
     task: JoinHandle<()>,
 }
@@ -4660,10 +4661,13 @@ impl HomeRelayServer {
         let origin = format!("http://127.0.0.1:{port}");
         let ws_dials = Arc::new(AtomicUsize::new(0));
         let ws_dials_bg = ws_dials.clone();
+        let first_accept = Arc::new(std::sync::OnceLock::new());
+        let accepted_at = first_accept.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let home_cfg = fixture.home_config.clone();
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
+                accepted_at.get_or_init(tokio::time::Instant::now);
                 let ws_dials_conn = ws_dials_bg.clone();
                 let tx_conn = tx.clone();
                 let home_cfg_conn = home_cfg.clone();
@@ -4699,6 +4703,7 @@ impl HomeRelayServer {
         Self {
             origin,
             ws_dials,
+            first_accept,
             accepted: rx,
             task,
         }
@@ -5921,7 +5926,21 @@ mod session_routes {
     use super::*;
     use spl_transport::SelectedPath;
     use spl_transport::client::ClientDialPolicy;
-    use spl_transport::session::{SessionConfig, SplSession};
+    use spl_transport::session::{SessionConfig, SessionEvent, SplSession};
+
+    async fn assert_losers_closed(listeners: Vec<TcpListener>) {
+        // Winning must close all the losing sockets, including a pending handshake.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for listener in listeners {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut hello = Vec::new();
+                socket.read_to_end(&mut hello).await.unwrap();
+                assert!(!hello.is_empty());
+            }
+        })
+        .await
+        .expect("a silent candidate was skipped or left open");
+    }
 
     async fn connect(silent: usize, direct: bool, allow_relay: bool) {
         let fixture = home_bridge_fixture();
@@ -5987,20 +6006,30 @@ mod session_routes {
         );
         assert_eq!(relay.ws_dials.load(Ordering::SeqCst), usize::from(!direct));
         assert!(elapsed < Duration::from_secs(8));
-        if !direct {
-            assert!(elapsed >= Duration::from_secs(5));
+        if direct {
+            assert!(relay.first_accept.get().is_none());
+            let dials: Vec<_> = session
+                .poll_events(64)
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::AttemptEvent(record) if record.phase == "dial" => Some(record),
+                    _ => None,
+                })
+                .collect();
+            let successes: Vec<_> = dials
+                .iter()
+                .filter(|record| record.failure_class.is_none())
+                .collect();
+            assert_eq!(successes.len(), 1);
+            assert_eq!(successes[0].endpoint, info.endpoint);
+        } else {
+            let delay = relay.first_accept.get().unwrap().duration_since(started);
+            assert!(
+                (Duration::from_secs(5)..Duration::from_secs(6)).contains(&delay),
+                "relay TCP accept at {delay:?}"
+            );
         }
-        // Winning must close all the losing sockets, including a pending handshake.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            for listener in listeners {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut hello = Vec::new();
-                socket.read_to_end(&mut hello).await.unwrap();
-                assert!(!hello.is_empty());
-            }
-        })
-        .await
-        .expect("a silent candidate was skipped or left open");
+        assert_losers_closed(listeners).await;
         session.shutdown().await;
         if let Some(task) = server {
             let (dial_time, _home) = task.await.unwrap();
@@ -6071,5 +6100,51 @@ mod session_routes {
         .unwrap();
         assert_eq!(relay.ws_dials.load(Ordering::SeqCst), 0);
         relay.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit loopback connection deadline test"]
+    async fn delayed_wrong_journal_outranks_fast_connect_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wrong = listener.local_addr().unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = closed.local_addr().unwrap();
+        drop(closed);
+        let (_, acceptor) = tls_pair_with_pin();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = acceptor.accept(tcp).await;
+        });
+        let mut cred = home_bridge_fixture().relay_only_credential("http://127.0.0.1:1".into());
+        for addr in [wrong, unreachable] {
+            cred.endpoints.push(EndpointAddr {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            });
+        }
+        let client = TransportClient::new_with_policy(
+            cred,
+            None,
+            ClientDialPolicy {
+                allow_relay: false,
+                max_direct_attempts: 1,
+                ..ClientDialPolicy::default()
+            },
+        )
+        .unwrap();
+        let failure = Box::pin(client.dial_carrier_with_meta())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(failure.error, TransportError::UnknownJournal(_)));
+        assert_eq!(failure.attempts.len(), 2);
+        for (index, addr, class) in [(0, wrong, "unknown_journal"), (1, unreachable, "io")] {
+            let record = &failure.attempts[index];
+            assert_eq!(record.ordinal, index);
+            assert_eq!(record.endpoint, Some(addr.to_string()));
+            assert_eq!(record.failure_class.as_deref(), Some(class));
+        }
+        peer.await.unwrap();
     }
 }

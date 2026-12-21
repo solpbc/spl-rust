@@ -4600,6 +4600,29 @@ async fn early_final_response(
 }
 
 #[tokio::test]
+async fn early_refusal_drains_in_flight_local_upload_after_response_eof() {
+    let (handle, mut server) = start_bridge_with_persistent_server().await;
+    let mut client = authenticated_client(&handle, AuthenticatedPath::Duplex).await;
+    client
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\nx")
+        .await
+        .unwrap();
+    let first = server.next_frame().await;
+    server.send_http(first.stream_id, "413 Payload Too Large", b"early");
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response_status(&response), 413);
+        // Model bytes already sent by the uploader when the refusal crossed it.
+        client.write_all(&vec![0; 512 * 1024]).await.unwrap();
+        client.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test]
 async fn journal_bridge_maps_early_final_responses_and_resets_once() {
     // Protocol: `.proto-ref/framing.md`, "stream lifecycle" — either side's
     // RESET fully closes the stream; late terminal frames must not create a

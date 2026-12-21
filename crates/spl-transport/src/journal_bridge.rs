@@ -2444,7 +2444,14 @@ async fn forward_upstream<S: LocalIo>(
             ResponseControl::Continue => {}
             ResponseControl::Complete => break true,
             ResponseControl::Incomplete => break false,
-            ResponseControl::Handled => return,
+            ResponseControl::Handled => {
+                if rx.early_final_status().is_some() {
+                    // The response writer has half-closed. Dropping unread bytes
+                    // here can reset the socket before the client reads the status.
+                    drain_local_upload(&mut read.inner, shutdown).await;
+                }
+                return;
+            }
         }
     };
     upload.stop();
@@ -2621,6 +2628,13 @@ async fn write_refusal_and_drain<S: LocalIo>(
     })
     .await;
 
+    drain_local_upload(&mut read, shutdown).await;
+}
+
+async fn drain_local_upload<R: AsyncRead + Unpin>(
+    read: &mut R,
+    shutdown: &mut watch::Receiver<bool>,
+) {
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut sink = [0u8; READ_BUF_BYTES];
     let _ = until_shutdown(shutdown, async {

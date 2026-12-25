@@ -1112,3 +1112,131 @@ async fn bridge_streaming_103_then_200_forwards_body_and_reconnect_clears_no_red
     let _ = call_ok_ffi(|| abi::session_destroy(sid));
     server_task.abort();
 }
+
+async fn reserved_peer(label: &'static str) -> (common::BasicJournalServer, u64) {
+    let pki = JournalPki::generate();
+    let journal = spawn_basic_journal(&pki, move |_, _| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{label}",
+            label.len()
+        )
+        .into_bytes()
+    })
+    .await;
+    let cred = pki.credential_json(vec![("127.0.0.1", journal.port)], None, None);
+    let id = call_ok_ffi(|| {
+        abi::session_create(
+            &serde_json::to_vec(&json!({
+                "credential": cred, "mode": "direct_only"
+            }))
+            .unwrap(),
+        )
+    })["session_id"]
+        .as_u64()
+        .unwrap();
+    call_ok_ffi(|| abi::session_connect(id, b"{}"));
+    (journal, id)
+}
+
+async fn check_serving(port: u16, key: &str, label: &str) {
+    let host = format!("127.0.0.1:{port}");
+    for (authority, cookie, expected) in [
+        ("invalid.example", key, "403"),
+        (host.as_str(), "", "403"),
+        (host.as_str(), key, "200"),
+    ] {
+        let header = if cookie.is_empty() {
+            String::new()
+        } else {
+            format!("Cookie: spl_loopback={cookie}\r\n")
+        };
+        let response = http_exchange(
+            port,
+            format!(
+                "GET /check HTTP/1.1\r\nHost: {authority}\r\n{header}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
+        if expected == "200" {
+            assert!(response.ends_with(label));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserved_loopback_survives_failed_install_rejects_competitors_and_parks() {
+    let (a, first) = reserved_peer("first").await;
+    let (b, second) = reserved_peer("second").await;
+    let owner = abi::LoopbackReservation::default();
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let busy = occupied.local_addr().unwrap().port();
+    let key = "a".repeat(64);
+    let start = |id, port: u16| {
+        abi::session_start_reserved_bridge(
+            id,
+            &serde_json::to_vec(&json!({
+                "fixed_capability":key,"port":port,"preferred_port_retry_ms":0
+            }))
+            .unwrap(),
+            &owner,
+        )
+    };
+    let bound = call_ok_ffi(|| start(first, busy));
+    let port = u16::try_from(bound["port"].as_u64().unwrap()).unwrap();
+    assert_ne!(busy, port);
+    assert_eq!(bound["used_preferred"], false);
+    let addr = ("127.0.0.1", port);
+    assert!(TcpListener::bind(addr).await.is_err());
+    // Roll back a failed installation before the consumer persisted the port.
+    call_ok_ffi(|| abi::session_stop_bridge(first));
+    let retry = call_ok_ffi(|| start(first, 0));
+    assert_eq!(retry["port"], port);
+    assert_eq!(retry["used_preferred"], true);
+    assert!(retry["fallback_reason"].is_null());
+    common::call_err_ffi(|| start(first, port));
+    common::call_err_ffi(|| start(second, port));
+    check_serving(port, &key, "first").await;
+    assert_eq!(b.opened_streams.load(Ordering::SeqCst), 0);
+    call_ok_ffi(|| abi::session_stop_bridge(first));
+    assert!(TcpListener::bind(addr).await.is_err());
+    common::call_err_ffi(|| {
+        abi::session_start_reserved_bridge(second, br#"{"capability_gate":false}"#, &owner)
+    });
+    common::call_err_ffi(|| {
+        abi::session_start_reserved_bridge(second, br#"{"fixed_capability":""}"#, &owner)
+    });
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    expect_closed(&mut idle).await;
+    let mut parked = TcpStream::connect(addr).await.unwrap();
+    let _ = parked.write_all(format!("GET /check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: spl_loopback={key}\r\n\r\n").as_bytes()).await;
+    let resumed = call_ok_ffi(|| start(second, busy));
+    assert_eq!(resumed["port"], port);
+    expect_closed(&mut parked).await;
+    call_ok_ffi(|| abi::session_shutdown(first));
+    check_serving(port, &key, "second").await;
+    assert_eq!(a.opened_streams.load(Ordering::SeqCst), 1);
+    assert_eq!(b.opened_streams.load(Ordering::SeqCst), 1);
+    call_ok_ffi(|| abi::session_stop_bridge(second));
+    common::call_err_ffi(|| start(first, 0));
+    assert!(TcpListener::bind(addr).await.is_err());
+    common::on_ffi_thread(|| owner.release());
+    common::call_err_ffi(|| start(second, 0));
+    assert!(TcpListener::bind(addr).await.is_ok());
+    call_ok_ffi(|| abi::session_shutdown(second));
+    for id in [first, second] {
+        call_ok_ffi(|| abi::session_destroy(id));
+    }
+}
+
+async fn expect_closed(parked: &mut TcpStream) {
+    let closed = tokio::time::timeout(Duration::from_secs(2), parked.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        closed.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    ));
+}

@@ -25,7 +25,8 @@ use crate::handshake::{HandshakeFailure, HandshakeStop, PersistedRefusalState};
 use crate::journal_bridge::{
     BridgeExtensions, BridgePolicy, BridgeStartError, CapabilityGate, CarrierOpener,
     JournalBridgeConfig, JournalBridgeHandle, JournalBridgeStatus, LoopbackBinding,
-    new_status_with_refusals, persisted_refusal_state, start_with_extensions_on_carrier,
+    LoopbackReservation, new_status_with_refusals, persisted_refusal_state,
+    start_with_extensions_on_carrier,
 };
 use crate::journal_bridge_carrier::{
     BodyTx, CarrierObserverEvent, CarrierStatsSnapshot, CarrierTermination, KeepalivePolicy,
@@ -1152,7 +1153,32 @@ impl SplSession {
         &self,
         config: SessionBridgeConfig,
     ) -> Result<LoopbackBinding, BridgeStartError> {
+        self.attach_bridge(config, None).await
+    }
+
+    /// Serve a reserved loopback address until this bridge stops.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either side already serves a bridge, the capability gate
+    /// is disabled, the address was released or the first bind fails.
+    pub async fn start_reserved_bridge(
+        &self,
+        config: SessionBridgeConfig,
+        reservation: &LoopbackReservation,
+    ) -> Result<LoopbackBinding, BridgeStartError> {
+        self.attach_bridge(config, Some(reservation)).await
+    }
+
+    async fn attach_bridge(
+        &self,
+        config: SessionBridgeConfig,
+        reservation: Option<&LoopbackReservation>,
+    ) -> Result<LoopbackBinding, BridgeStartError> {
         let mut slot = self.bridge.lock().await;
+        if reservation.is_some() && slot.is_some() {
+            return Err(BridgeStartError::Bind(std::io::ErrorKind::AddrInUse.into()));
+        }
         if self.carrier.is_shut_down() {
             return Err(BridgeStartError::Bind(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -1192,6 +1218,7 @@ impl SplSession {
             extensions,
             self.carrier.clone(),
             false,
+            reservation,
         )
         .await?;
         if self.carrier.is_shut_down() {

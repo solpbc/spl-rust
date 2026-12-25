@@ -1070,7 +1070,7 @@ pub async fn start_with_extensions(
         carrier_options,
         status,
     ));
-    start_with_extensions_on_carrier(config, extensions, carrier, true).await
+    start_with_extensions_on_carrier(config, extensions, carrier, true, None).await
 }
 
 #[expect(
@@ -1082,6 +1082,7 @@ pub(crate) async fn start_with_extensions_on_carrier(
     extensions: BridgeExtensions,
     carrier: Arc<MuxCarrier>,
     owns_carrier: bool,
+    reservation: Option<&LoopbackReservation>,
 ) -> Result<JournalBridgeHandle, BridgeStartError> {
     let JournalBridgeConfig {
         opener: _,
@@ -1121,12 +1122,28 @@ pub(crate) async fn start_with_extensions_on_carrier(
         (CapabilityGate::Enabled, None) => CapabilityState::Enabled(Arc::new(mint_capability()?)),
         (CapabilityGate::Disabled, _) => CapabilityState::Disabled,
     };
-    let (listener, binding) = bind_loopback_listener(
-        requested_port,
-        preferred_port_fallback,
-        preferred_port_retry_ms,
-    )
-    .await?;
+    let (listener, binding) = if let Some(owner) = reservation {
+        if capability.value().is_none_or(str::is_empty) {
+            return Err(BridgeStartError::Bind(
+                std::io::ErrorKind::PermissionDenied.into(),
+            ));
+        }
+        owner
+            .attach(
+                requested_port,
+                preferred_port_fallback,
+                preferred_port_retry_ms,
+            )
+            .await?
+    } else {
+        let (tcp, binding) = bind_loopback_listener(
+            requested_port,
+            preferred_port_fallback,
+            preferred_port_retry_ms,
+        )
+        .await?;
+        (TcpSource::Direct(tcp), binding)
+    };
     let port = binding.port;
     let browser_authorizer = (!disable_bootstrap
         && capability.value().is_some()
@@ -1342,17 +1359,150 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// App-owned loopback address for successive sessions of one journal.
+/// Stop the serving bridge and retire all users of the origin before release.
+/// The first successful bind chooses the port for the reservation's lifetime.
+#[derive(Default)]
+pub struct LoopbackReservation(tokio::sync::Mutex<Reservation>);
+
+type AttachReply = oneshot::Sender<std::io::Result<mpsc::Receiver<TcpStream>>>;
+
+#[derive(Default)]
+enum Reservation {
+    #[default]
+    New,
+    Bound {
+        port: u16,
+        attach: mpsc::Sender<AttachReply>,
+        task: JoinHandle<()>,
+    },
+    Released,
+}
+
+impl LoopbackReservation {
+    async fn attach(
+        &self,
+        requested: u16,
+        fallback: bool,
+        retry_ms: u64,
+    ) -> Result<(TcpSource, LoopbackBinding), BridgeStartError> {
+        let mut state = self.0.lock().await;
+        let binding = if matches!(*state, Reservation::New) {
+            let (listener, binding) = bind_loopback_listener(requested, fallback, retry_ms).await?;
+            let backlog = listener.into_std().map_err(BridgeStartError::Bind)?;
+            let listener = backlog
+                .try_clone()
+                .and_then(TcpListener::from_std)
+                .map_err(BridgeStartError::Bind)?;
+            let (attach, inbox) = mpsc::channel(1);
+            *state = Reservation::Bound {
+                port: binding.port,
+                attach,
+                task: tokio::spawn(route_loopback(listener, backlog, inbox)),
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        let closed = || BridgeStartError::Bind(std::io::ErrorKind::BrokenPipe.into());
+        let Reservation::Bound { port, attach, .. } = &*state else {
+            return Err(closed());
+        };
+        let (reply, receiver) = oneshot::channel();
+        attach.send(reply).await.map_err(|_| closed())?;
+        let streams = receiver
+            .await
+            .map_err(|_| closed())?
+            .map_err(BridgeStartError::Bind)?;
+        let preferred = requested == 0 || requested == *port;
+        Ok((
+            TcpSource::Reserved(streams),
+            binding.unwrap_or_else(|| LoopbackBinding {
+                port: *port,
+                used_preferred: preferred,
+                fallback_reason: (!preferred).then(|| "reserved".to_owned()),
+            }),
+        ))
+    }
+
+    /// Permanently disable attachment and wait until the listener has closed.
+    pub async fn release(&self) {
+        let mut state = self.0.lock().await;
+        if let Reservation::Bound { task, .. } =
+            std::mem::replace(&mut *state, Reservation::Released)
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+// Tokio readiness can lag the kernel. Establish the handoff boundary with
+// a nonblocking accept on the same socket. Fail closed under sustained load.
+fn drain_backlog(listener: &std::net::TcpListener) -> std::io::Result<()> {
+    for _ in 0..256 {
+        match listener.accept() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::WouldBlock.into())
+}
+
+// Only the acceptor switches destinations. Each bridge owns its queue, so
+// sockets already accepted cannot migrate. Dropping the owner closes the inbox.
+async fn route_loopback(
+    listener: TcpListener,
+    backlog: std::net::TcpListener,
+    mut inbox: mpsc::Receiver<AttachReply>,
+) {
+    let mut target: Option<mpsc::Sender<TcpStream>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            reply = inbox.recv() => {
+                let Some(reply) = reply else {return};
+                if target.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    let _ = reply.send(Err(std::io::ErrorKind::AddrInUse.into()));
+                } else if let Err(error) = drain_backlog(&backlog) {
+                    let _ = reply.send(Err(error));
+                } else {
+                    let (tx, rx) = mpsc::channel(64);
+                    if reply.send(Ok(rx)).is_ok() {
+                        target = Some(tx);
+                    }
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        if let Some(tx) = &target {
+                            let _ = tx.try_send(stream);
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        }
+    }
+}
+
+enum TcpSource {
+    Direct(TcpListener),
+    Reserved(mpsc::Receiver<TcpStream>),
+}
+
 /// Every source of connections the accept loop serves.
 struct Listeners {
-    tcp: Option<TcpListener>,
+    tcp: Option<TcpSource>,
     authenticated: mpsc::Receiver<Box<dyn AuthenticatedStream>>,
 }
 
-async fn accept_tcp(
-    listener: Option<&TcpListener>,
-) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+async fn accept_tcp(listener: Option<&mut TcpSource>) -> Option<std::io::Result<TcpStream>> {
     match listener {
-        Some(listener) => listener.accept().await,
+        Some(TcpSource::Direct(tcp)) => Some(tcp.accept().await.map(|(stream, _)| stream)),
+        Some(TcpSource::Reserved(rx)) => rx.recv().await.map(Ok),
         None => std::future::pending().await,
     }
 }
@@ -1366,7 +1516,7 @@ async fn accept_loop(
     listener_guard: ListenerActiveGuard,
 ) -> JournalBridgeStatus {
     let Listeners {
-        tcp: listener,
+        tcp: mut listener,
         mut authenticated,
     } = listeners;
     let mut requests = JoinSet::new();
@@ -1378,8 +1528,9 @@ async fn accept_loop(
                 break;
             }
             Some(_) = requests.join_next(), if !requests.is_empty() => {}
-            accepted = accept_tcp(listener.as_ref()), if listener.is_some() => {
-                let Ok((stream, _)) = accepted else {
+            accepted = accept_tcp(listener.as_mut()) => {
+                let Some(accepted) = accepted else { break };
+                let Ok(stream) = accepted else {
                     continue;
                 };
                 crate::socket_util::configure_tcp_stream(&stream);
@@ -2877,6 +3028,54 @@ fn safe_content_type(content_type: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn parked_socket_already_in_backlog_cannot_reach_replacement() {
+        let owner = LoopbackReservation::default();
+        let (first, binding) = owner.attach(0, false, 0).await.unwrap();
+        drop(first);
+        let addr = ("127.0.0.1", binding.port);
+        // Deliberately queue a connection without yielding to Tokio's reactor.
+        let mut parked = std::net::TcpStream::connect(addr).unwrap();
+        std::io::Write::write_all(&mut parked, b"parked").unwrap();
+        let (mut second, _) = owner.attach(0, false, 0).await.unwrap();
+        let fresh = TcpStream::connect(addr).await.unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(2), accept_tcp(Some(&mut second)))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), fresh.local_addr().unwrap());
+        drop(second);
+        owner.release().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_attachment_cannot_take_or_reopen_a_reservation() {
+        let owner = LoopbackReservation::default();
+        let busy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = busy.local_addr().unwrap().port();
+        assert!(owner.attach(port, false, 0).await.is_err());
+        tokio::select! {
+            biased;
+            _ = owner.attach(port, true, 5000) => panic!("preferred port is occupied"),
+            () = tokio::task::yield_now() => {}
+        }
+        let (first, binding) = owner.attach(0, false, 0).await.unwrap();
+        drop(first);
+        // On this single-threaded runtime cancellation wins before the acceptor replies.
+        tokio::select! {
+            biased;
+            _ = owner.attach(0, false, 0) => panic!("unexpected synchronous attachment"),
+            () = std::future::ready(()) => {}
+        }
+        let (second, resumed) = owner.attach(0, false, 0).await.unwrap();
+        assert_eq!(binding.port, resumed.port);
+        drop(second);
+        owner.release().await;
+        assert!(owner.attach(0, false, 0).await.is_err());
+        assert!(TcpListener::bind(("127.0.0.1", binding.port)).await.is_ok());
+    }
 
     #[test]
     fn bridge_policy_default_matches_current_bridge() {

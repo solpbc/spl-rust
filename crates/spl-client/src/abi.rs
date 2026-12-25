@@ -1419,8 +1419,36 @@ struct StartBridgeReq {
     max_request_body_bytes: Option<u64>,
 }
 
+/// One journal origin retained across session changes. Rust adapters only.
+#[derive(Default)]
+pub struct LoopbackReservation(spl_transport::journal_bridge::LoopbackReservation);
+
+impl LoopbackReservation {
+    /// Permanently close this address after stopping the bridge and retiring callers.
+    pub fn release(&self) {
+        runtime().block_on(self.0.release());
+    }
+}
+
+/// Attach to an app-owned address. The returned port supersedes any hint.
+pub fn session_start_reserved_bridge(
+    session_id: u64,
+    req_json: &[u8],
+    owner: &LoopbackReservation,
+) -> Zeroizing<Vec<u8>> {
+    start_bridge(session_id, req_json, Some(owner))
+}
+
 /// Attach a loopback HTTP proxy onto this session's existing carrier (zero second dial).
 pub fn session_start_bridge(session_id: u64, req_json: &[u8]) -> Zeroizing<Vec<u8>> {
+    start_bridge(session_id, req_json, None)
+}
+
+fn start_bridge(
+    session_id: u64,
+    req_json: &[u8],
+    owner: Option<&LoopbackReservation>,
+) -> Zeroizing<Vec<u8>> {
     catch_abi(|| {
         let session = match require_session(session_id) {
             Ok(s) => s,
@@ -1454,7 +1482,11 @@ pub fn session_start_bridge(session_id: u64, req_json: &[u8]) -> Zeroizing<Vec<u
             stream_all_responses: req.stream_all_responses,
             max_request_body_bytes: req.max_request_body_bytes.unwrap_or(8 * 1024 * 1024),
         };
-        match runtime().block_on(session.start_bridge(config)) {
+        let result = match owner {
+            None => runtime().block_on(session.start_bridge(config)),
+            Some(owner) => runtime().block_on(session.start_reserved_bridge(config, &owner.0)),
+        };
+        match result {
             Ok(binding) => ok_json(serde_json::json!({
                 "port": binding.port,
                 "used_preferred": binding.used_preferred,

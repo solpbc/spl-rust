@@ -329,7 +329,8 @@ pub struct KeepalivePolicy {
     pub interval: Duration,
     /// Deadline for a `PONG` reply to each `PING`.
     pub deadline: Duration,
-    /// Consecutive missed probes before tearing down the carrier.
+    /// Consecutive missed probes before checking for loss. Active transfers
+    /// can defer teardown for up to 30 seconds since the last matching PONG.
     pub missed_limit: u32,
     /// Whether periodic keepalive `PING` probes run on relay carriers.
     pub run_on_relay: bool,
@@ -1833,6 +1834,7 @@ struct StreamState {
     delivery: mpsc::Sender<DeliveryEvent>,
     pending_delivery: VecDeque<DeliveryEvent>,
     ready_queued: bool,
+    wait: Option<UploadWait>,
     activity: Arc<ActivityTracker>,
 }
 
@@ -1844,9 +1846,86 @@ impl Drop for StreamState {
     }
 }
 
-struct OutstandingProbe {
-    nonce: [u8; 8],
-    deadline: Instant,
+const DEFERRAL_LIMIT: Duration = Duration::from_secs(30);
+
+struct UploadWait {
+    since: Instant,
+    first_ping_behind: u64,
+    partial_credit: bool,
+}
+
+struct Keepalive {
+    // Periodic nonces are consecutive. Zero is reserved for the initial verdict.
+    pending: std::ops::Range<u64>,
+    deadline: Option<Instant>,
+    pong_origin: Instant,
+    last_stream_frame: Option<Instant>,
+}
+
+impl Keepalive {
+    fn new() -> Self {
+        Self {
+            pending: 1..1,
+            deadline: None,
+            pong_origin: Instant::now(),
+            last_stream_frame: None,
+        }
+    }
+
+    fn acknowledge(&mut self, nonce: [u8; 8]) {
+        let nonce = u64::from_be_bytes(nonce);
+        if self.pending.contains(&nonce) {
+            self.pending.start = nonce + 1;
+            self.pong_origin = Instant::now();
+            if self.pending.is_empty() {
+                self.deadline = None;
+            }
+        }
+    }
+
+    fn tick(
+        &mut self,
+        writer: &mut CoordinatorWriter,
+        streams: &HashMap<u32, StreamState>,
+        policy: KeepalivePolicy,
+    ) -> Result<(), ()> {
+        let now = Instant::now();
+        if let Some(deadline) = self.deadline {
+            if now < deadline {
+                return Ok(());
+            }
+            if self.pending.end - self.pending.start >= u64::from(policy.missed_limit) {
+                let window = policy
+                    .interval
+                    .max(policy.deadline)
+                    .saturating_mul(policy.missed_limit);
+                let active = self
+                    .last_stream_frame
+                    .is_some_and(|at| now.duration_since(at) < window);
+                let waiting = streams.values().any(|stream| {
+                    stream.wait.as_ref().is_some_and(|wait| {
+                        // After a partial grant, only the buffered tail can delay
+                        // a PING. A PONG sent behind that DATA proves it drained.
+                        let drained = wait.partial_credit
+                            && (self.pending.start > wait.first_ping_behind
+                                || !stream.upload.has_uncredited_data());
+                        !drained && now.duration_since(wait.since) < DEFERRAL_LIMIT
+                    })
+                });
+                if now.duration_since(self.pong_origin) >= DEFERRAL_LIMIT || !(active || waiting) {
+                    return Err(());
+                }
+            }
+        }
+
+        let nonce = self.pending.end.to_be_bytes();
+        let frame = Frame::control_ping(nonce).encode().map_err(|_| ())?;
+        send_writer(writer, frame, Vec::new()).map_err(|_| ())?;
+        writer.last_ping = self.pending.end;
+        self.pending.end += 1;
+        self.deadline = Some(now + policy.deadline);
+        Ok(())
+    }
 }
 
 struct WriterPacket {
@@ -1862,11 +1941,16 @@ enum WriterEvent {
 struct CoordinatorWriter {
     tx: mpsc::Sender<WriterPacket>,
     inflight: usize,
+    last_ping: u64,
 }
 
 impl CoordinatorWriter {
     fn new(tx: mpsc::Sender<WriterPacket>) -> Self {
-        Self { tx, inflight: 0 }
+        Self {
+            tx,
+            inflight: 0,
+            last_ping: 0,
+        }
     }
 
     fn has_room(&self) -> bool {
@@ -1986,9 +2070,7 @@ async fn coordinator_task(
     interval.tick().await;
     let mut keepalive_enabled = keepalive.run_on_relay
         || matches!(kind, CarrierKind::Lan | CarrierKind::Keyed { relay: false });
-    let mut outstanding: Option<OutstandingProbe> = None;
-    let mut missed = 0u32;
-    let mut next_nonce = 1u64;
+    let mut probes = Keepalive::new();
     let mut verdict_waiters: Vec<oneshot::Sender<Result<(), CarrierTermination>>> = Vec::new();
     let mut draining_mode = false;
 
@@ -2010,13 +2092,10 @@ async fn coordinator_task(
                             &mut ready,
                             &mut writer,
                             &buf[..n],
-                            &mut outstanding,
-                            &mut missed,
+                            &mut probes,
                             &hooks,
                         ) {
                             Ok(()) => {
-                                outstanding = None;
-                                missed = 0;
                                 for waiter in verdict_waiters.drain(..) {
                                     let _ = waiter.send(Ok(()));
                                 }
@@ -2075,20 +2154,18 @@ async fn coordinator_task(
                         }
                     }
                     Some(CarrierCommand::SetKeepalive(new_policy)) => {
+                        let was_enabled = keepalive_enabled;
                         keepalive = new_policy;
                         keepalive_enabled = keepalive.run_on_relay || matches!(kind, CarrierKind::Lan | CarrierKind::Keyed { relay: false });
                         interval = tokio::time::interval(keepalive.interval.max(Duration::from_millis(1)));
                         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                         interval.tick().await;
-                        if let Some(probe) = outstanding.as_mut() {
-                            let clamped = Instant::now() + keepalive.deadline;
-                            if probe.deadline > clamped {
-                                probe.deadline = clamped;
-                            }
-                        }
-                        if !keepalive_enabled {
-                            outstanding = None;
-                            missed = 0;
+                        if !keepalive_enabled || !was_enabled {
+                            let next = probes.pending.end;
+                            probes = Keepalive::new();
+                            probes.pending = next..next;
+                        } else if let Some(deadline) = &mut probes.deadline {
+                            *deadline = (*deadline).min(Instant::now() + keepalive.deadline);
                         }
                         CoordinatorStep::Continue
                     }
@@ -2100,9 +2177,7 @@ async fn coordinator_task(
                             let first_probe = verdict_waiters.is_empty();
                             verdict_waiters.push(reply);
                             if first_probe {
-                                let nonce = next_nonce.to_be_bytes();
-                                next_nonce = next_nonce.saturating_add(1);
-                                match Frame::control_ping(nonce)
+                                match Frame::control_ping([0; 8])
                                     .encode()
                                     .map_err(|e| TransportError::Mux(MuxError::Frame(e)))
                                     .and_then(|frame| send_writer(&mut writer, frame, Vec::new()))
@@ -2188,7 +2263,7 @@ async fn coordinator_task(
                 }
             }
             _ = interval.tick(), if keepalive_enabled => {
-                match handle_keepalive(&mut writer, &mut outstanding, &mut missed, &mut next_nonce, keepalive) {
+                match probes.tick(&mut writer, &streams, keepalive) {
                     Ok(()) => CoordinatorStep::Continue,
                     Err(()) => CoordinatorStep::Error(writer_error("carrier keepalive failed"), None),
                 }
@@ -2428,7 +2503,6 @@ async fn read_verdict_before_teardown(
 }
 
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "inbound frame handling threads demux, streams, writer, probes, and telemetry hooks together"
 )]
@@ -2438,11 +2512,21 @@ fn handle_read(
     ready: &mut VecDeque<u32>,
     writer: &mut CoordinatorWriter,
     data: &[u8],
-    outstanding: &mut Option<OutstandingProbe>,
-    missed: &mut u32,
+    probes: &mut Keepalive,
     hooks: &CoordinatorRuntimeHooks,
 ) -> Result<(), TransportError> {
-    let with_meta = match demux.feed_with_meta(data) {
+    let with_meta = match demux.feed_observing_streams(data, |id, flags| {
+        probes.last_stream_frame = Some(Instant::now());
+        if let Some(stream) = streams.get_mut(&id) {
+            if flags == spl_core::frame::FLAG_WINDOW && stream.upload.emitted_body_len_u64() > 0 {
+                if let Some(wait) = &mut stream.wait {
+                    wait.partial_credit = true;
+                }
+            } else {
+                stream.wait = None;
+            }
+        }
+    }) {
         Ok(out) => out,
         Err(MuxError::Protocol(violation)) => {
             log_frame_violation(violation);
@@ -2473,18 +2557,7 @@ fn handle_read(
         send_writer(writer, frame, Vec::new())?;
     }
     for nonce in out.inbound_pongs {
-        #[expect(
-            clippy::map_unwrap_or,
-            reason = "the copied keepalive check keeps a missing outstanding probe distinct in the expression"
-        )]
-        if outstanding
-            .as_ref()
-            .map(|probe| probe.nonce == nonce)
-            .unwrap_or(false)
-        {
-            *outstanding = None;
-            *missed = 0;
-        }
+        probes.acknowledge(nonce);
     }
     for (stream_id, credit) in out.window_grants {
         let grant = streams
@@ -2677,6 +2750,7 @@ fn open_stream_on_carrier(
         delivery,
         pending_delivery: VecDeque::new(),
         ready_queued: true,
+        wait: None,
         activity,
     };
     demux.open_stream(stream_id);
@@ -2902,6 +2976,19 @@ fn pump_upload_once(
     })?;
     let body_leases = take_body_leases(&mut state.staged_leases, body_bytes)?;
     send_writer(writer, frame, body_leases)?;
+    // poll_send emits DATA until its final, standalone CLOSE.
+    if !state.upload.is_done() {
+        match &mut state.wait {
+            Some(wait) if !wait.partial_credit => wait.first_ping_behind = writer.last_ping + 1,
+            _ => {
+                state.wait = Some(UploadWait {
+                    since: Instant::now(),
+                    first_ping_behind: writer.last_ping + 1,
+                    partial_credit: false,
+                });
+            }
+        }
+    }
     Ok(true)
 }
 
@@ -2975,35 +3062,6 @@ fn fanout_carrier_failed(
             .delivery
             .try_send(DeliveryEvent::CarrierFailed(*termination));
     }
-}
-
-fn handle_keepalive(
-    writer: &mut CoordinatorWriter,
-    outstanding: &mut Option<OutstandingProbe>,
-    missed: &mut u32,
-    next_nonce: &mut u64,
-    keepalive: KeepalivePolicy,
-) -> Result<(), ()> {
-    let now = Instant::now();
-    if let Some(probe) = outstanding.as_ref() {
-        if now < probe.deadline {
-            return Ok(());
-        }
-        *missed = missed.saturating_add(1);
-        if *missed >= keepalive.missed_limit {
-            return Err(());
-        }
-    }
-
-    let nonce = next_nonce.to_be_bytes();
-    *next_nonce = next_nonce.saturating_add(1);
-    let frame = Frame::control_ping(nonce).encode().map_err(|_| ())?;
-    send_writer(writer, frame, Vec::new()).map_err(|_| ())?;
-    *outstanding = Some(OutstandingProbe {
-        nonce,
-        deadline: now + keepalive.deadline,
-    });
-    Ok(())
 }
 
 fn send_writer(
@@ -5123,6 +5181,7 @@ mod tests {
                 delivery,
                 pending_delivery: VecDeque::new(),
                 ready_queued: false,
+                wait: None,
                 activity: ActivityTracker::new(),
             },
         );
@@ -5132,6 +5191,7 @@ mod tests {
         let mut writer = CoordinatorWriter {
             tx: writer_tx,
             inflight: WRITER_QUEUE - 1,
+            last_ping: 0,
         };
         let mut response = StreamRx {
             stream_id: 1,
@@ -5742,16 +5802,14 @@ mod tests {
         for nonce in 0..PING_COUNT {
             burst.extend_from_slice(&Frame::control_ping([nonce as u8; 8]).encode().unwrap());
         }
-        let mut outstanding = None;
-        let mut missed = 0;
+        let mut probes = Keepalive::new();
         handle_read(
             &mut demux,
             &mut streams,
             &mut ready,
             &mut writer,
             &burst,
-            &mut outstanding,
-            &mut missed,
+            &mut probes,
             &hooks,
         )
         .unwrap();
@@ -5770,8 +5828,7 @@ mod tests {
             &mut ready,
             &mut writer,
             &response,
-            &mut outstanding,
-            &mut missed,
+            &mut probes,
             &hooks,
         )
         .unwrap();
@@ -5781,22 +5838,252 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn carrier_keepalive_tears_down_silent_wedged_carrier() {
-        let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 256 * 1024);
-        let mut decoder = FrameDecoder::new();
-        let mut rx = open_test_stream(&commands, "/silent", Vec::new()).await;
-        read_request_close(&mut server, &mut decoder, 1).await;
+    async fn carrier_keepalive_slow_tail_after_partial_credit() {
+        check_slow_tail(true).await;
+        check_slow_tail(false).await;
+    }
 
+    async fn check_slow_tail(reply: bool) {
+        let (commands, alive, mut server) = spawn_duplex_carrier(
+            KeepaliveConfig {
+                interval: Duration::from_millis(500),
+                deadline: Duration::from_millis(500),
+                max_missed: 3,
+            },
+            INITIAL_WINDOW,
+        );
+        let mut decoder = FrameDecoder::new();
+        let earlier = next_frame(&mut server, &mut decoder).await;
+        assert_eq!(earlier.flags, FLAG_PING);
+        let (tx, mut rx, budget) = open_test_pipe(&commands, "/tail", 896 * 1024).await;
+        feed_test_body(tx, 896 * 1024, 7).await.unwrap();
+        tokio::time::timeout(TEST_INTERVAL, async {
+            while budget.snapshot().reserved > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("upload buffered before the next ping");
+        // Drain 8 KiB per 100 ms. The peer grants half a window before it
+        // sees the next PING, with the remaining DATA still ahead of it.
+        let mut window = spl_core::mux::RecvWindow::new();
+        let mut grants = 0;
+        let mut data = Vec::new();
+        let mut closed = false;
+        loop {
+            let frame = next_frame(&mut server, &mut decoder).await;
+            if frame.flags == FLAG_PING {
+                assert!(closed);
+                assert_eq!(
+                    data,
+                    http::build_request("POST", "/tail", &[], &vec![7; 896 * 1024])
+                );
+                send_frame(&mut server, 0, FLAG_PONG, &frame.payload).await;
+                break;
+            }
+            closed |= frame.flags & FLAG_CLOSE != 0;
+            if frame.flags & FLAG_DATA != 0 {
+                data.extend_from_slice(&frame.payload);
+                let bytes = frame.payload.len();
+                tick_probes(bytes / 8192).await;
+                window.debit(bytes).unwrap();
+                if let Some(n) = window.consume(bytes as u64) {
+                    grants += 1;
+                    send_frame(&mut server, 0, FLAG_PONG, &earlier.payload).await;
+                    server
+                        .write_all(&Frame::window(1, n).encode().unwrap())
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    alive.load(Ordering::SeqCst),
+                    "dropped after {grants} grants"
+                );
+            }
+        }
+        assert_eq!(grants, 1);
+        if !reply {
+            tick_probes(22).await;
+            assert!(!alive.load(Ordering::SeqCst), "tail already drained");
+            return;
+        }
+        send_frame(
+            &mut server,
+            1,
+            FLAG_DATA | FLAG_CLOSE,
+            &http_response(b"ok"),
+        )
+        .await;
+        assert_stream_completes(&mut rx, b"ok").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_late_pong_retires_only_older_probes() {
+        let mut probes = Keepalive::new();
+        let (tx, mut packets) = mpsc::channel(4);
+        let mut writer = CoordinatorWriter::new(tx);
+        let streams = HashMap::new();
+        let mut pings = Vec::new();
         for _ in 0..3 {
-            tokio::time::advance(TEST_INTERVAL + TEST_DEADLINE).await;
+            probes
+                .tick(&mut writer, &streams, KeepalivePolicy::default())
+                .unwrap();
+            let mut decoder = FrameDecoder::new();
+            decoder.feed(&packets.recv().await.unwrap().bytes);
+            pings.push(
+                decoder
+                    .next_frame()
+                    .unwrap()
+                    .unwrap()
+                    .payload
+                    .try_into()
+                    .unwrap(),
+            );
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let deadline = probes.deadline;
+        probes.acknowledge(pings[1]);
+        assert_eq!(probes.deadline, deadline);
+        let matched = probes.pong_origin;
+        tokio::time::advance(TEST_INTERVAL).await;
+        for stray in [pings[0], pings[1], [0; 8], [255; 8]] {
+            probes.acknowledge(stray);
+        }
+        assert_eq!(probes.pong_origin, matched);
+        probes.acknowledge(pings[2]);
+        assert!(probes.pong_origin > matched);
+        assert!(probes.deadline.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_new_data_does_not_renew_unanswered_wait() {
+        let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
+        let mut decoder = FrameDecoder::new();
+        let (tx, _rx, _) = open_test_pipe(&commands, "/wait", 1).await;
+        assert_eq!(next_frame(&mut server, &mut decoder).await.stream_id, 1);
+        let ping = next_frame(&mut server, &mut decoder).await;
+        assert_eq!(ping.flags, FLAG_PING);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        send_frame(&mut server, 0, FLAG_PONG, &ping.payload).await;
+        feed_test_body(tx, 1, 7).await.unwrap();
+        read_request_close(&mut server, &mut decoder, 1).await;
+        tick_probes(5).await;
+        assert!(alive.load(Ordering::SeqCst));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tick_probes(1).await;
+        assert!(!alive.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_fresh_stream_cannot_extend_pong_limit() {
+        let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
+        let mut decoder = FrameDecoder::new();
+        let _first = open_test_stream(&commands, "/first", Vec::new()).await;
+        read_request_close(&mut server, &mut decoder, 1).await;
+        tick_probes(4).await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        let _second = open_test_stream(&commands, "/second", Vec::new()).await;
+        read_request_close(&mut server, &mut decoder, 3).await;
+        send_frame(&mut server, 1, FLAG_DATA, b"H").await;
+        tokio::task::yield_now().await;
+        assert!(alive.load(Ordering::SeqCst));
+        tick_probes(8).await;
+        assert!(!alive.load(Ordering::SeqCst));
+    }
+
+    async fn tick_probes(count: usize) {
+        for _ in 0..count {
+            tokio::time::advance(TEST_INTERVAL).await;
             tokio::task::yield_now().await;
         }
-        // The journal never answered, so teardown first waits briefly for its verdict.
+    }
+
+    // framing.md, initiator behavior: a delayed PONG is not proof of loss.
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_survives_backpressure_and_resumes_after_credit() {
+        let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
+        let mut decoder = FrameDecoder::new();
+        let mut rx = open_test_stream(&commands, "/slow", vec![7; INITIAL_WINDOW]).await;
+        tick_probes(5).await;
+        let mut received = 0;
+        while received < INITIAL_WINDOW {
+            let frame = next_frame(&mut server, &mut decoder).await;
+            if frame.flags & FLAG_DATA != 0 {
+                received += frame.payload.len();
+            }
+        }
+        let grant = Frame::window(1, 4096).encode().unwrap();
+        server.write_all(&grant).await.unwrap();
+        assert!(read_request_close(&mut server, &mut decoder, 1).await > 0);
+        tick_probes(5).await;
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "lost while awaiting the response"
+        );
+        send_frame(
+            &mut server,
+            1,
+            FLAG_DATA | FLAG_CLOSE,
+            &http_response(b"ok"),
+        )
+        .await;
+        assert_stream_completes(&mut rx, b"ok").await;
+        let _next = open_test_stream(&commands, "/next", Vec::new()).await;
+        read_request_close(&mut server, &mut decoder, 3).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_tears_down_silent_wedged_carrier() {
+        let (_commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
+        let mut decoder = FrameDecoder::new();
+        let ping = next_frame(&mut server, &mut decoder).await;
+        assert_eq!(ping.flags, FLAG_PING);
+        tick_probes(1).await;
+        assert!(alive.load(Ordering::SeqCst));
+        tick_probes(1).await;
         tokio::time::advance(VERDICT_READ_TIMEOUT).await;
         tokio::task::yield_now().await;
-
         assert!(!alive.load(Ordering::SeqCst));
-        assert_stream_eof(&mut rx).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_partial_http_head_answers_only_its_stream() {
+        let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
+        let mut decoder = FrameDecoder::new();
+        let _a = open_test_stream(&commands, "/a", Vec::new()).await;
+        read_request_close(&mut server, &mut decoder, 1).await;
+        let mut b = open_test_stream(&commands, "/b", Vec::new()).await;
+        read_request_close(&mut server, &mut decoder, 3).await;
+        let frame = Frame::new(1, FLAG_DATA, vec![b'H']).encode().unwrap();
+        let (prefix, last) = frame.split_at(frame.len() - 1);
+        server.write_all(prefix).await.unwrap();
+        tick_probes(5).await;
+        assert!(alive.load(Ordering::SeqCst));
+        server.write_all(last).await.unwrap();
+        tick_probes(4).await;
+        assert!(alive.load(Ordering::SeqCst));
+        b.cancel();
+        read_until_reset(&mut server, &mut decoder, 3).await;
+        tick_probes(1).await;
+        assert!(!alive.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_keepalive_window_with_no_more_data_expires() {
+        let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
+        let mut decoder = FrameDecoder::new();
+        let _rx = open_test_stream(&commands, "/credit", Vec::new()).await;
+        let len = read_request_close(&mut server, &mut decoder, 1).await;
+        tick_probes(4).await;
+        server
+            .write_all(&Frame::window(1, len as u32).encode().unwrap())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tick_probes(1).await;
+        assert!(alive.load(Ordering::SeqCst));
+        tick_probes(2).await;
+        assert!(!alive.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

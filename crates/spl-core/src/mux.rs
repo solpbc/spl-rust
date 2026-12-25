@@ -320,6 +320,11 @@ impl WindowedUpload {
         Ok(None)
     }
 
+    /// Whether the peer has returned less credit than the DATA sent.
+    pub fn has_uncredited_data(&self) -> bool {
+        self.send_credit < INITIAL_WINDOW
+    }
+
     /// True once the half-closing `CLOSE` has been emitted (nothing left to send).
     pub fn is_done(&self) -> bool {
         self.closed
@@ -1036,6 +1041,20 @@ impl CarrierDemux {
     ///
     /// Panics only if an internally-known stream disappears between the
     /// preceding membership check and its same-pass state transition.
+    pub fn feed_with_meta(&mut self, data: &[u8]) -> Result<DemuxOutputWithMeta, MuxError> {
+        self.feed_observing_streams(data, |_, _| {})
+    }
+
+    /// Like [`Self::feed_with_meta`], reporting each known stream's frames
+    /// even when a partial HTTP message produces no event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::feed_with_meta`].
+    ///
+    /// # Panics
+    ///
+    /// The same invariants apply as in [`Self::feed_with_meta`].
     #[expect(
         clippy::expect_used,
         reason = "each expectation follows an explicit same-pass stream membership check"
@@ -1048,7 +1067,11 @@ impl CarrierDemux {
         clippy::unnested_or_patterns,
         reason = "separate error arms document the two locally recoverable assembly failures"
     )]
-    pub fn feed_with_meta(&mut self, data: &[u8]) -> Result<DemuxOutputWithMeta, MuxError> {
+    pub fn feed_observing_streams(
+        &mut self,
+        data: &[u8],
+        mut on_frame: impl FnMut(u32, u8),
+    ) -> Result<DemuxOutputWithMeta, MuxError> {
         if let Some(violation) = self.fatal_violation {
             return Err(MuxError::Protocol(violation));
         }
@@ -1094,6 +1117,7 @@ impl CarrierDemux {
                 continue;
             }
 
+            on_frame(stream_id, frame.flags);
             if frame.flags == FLAG_RESET {
                 let reason = ResetReason::from_payload(&frame.payload);
                 meta.peer_resets

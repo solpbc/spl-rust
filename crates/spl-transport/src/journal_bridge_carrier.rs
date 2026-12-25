@@ -6052,13 +6052,13 @@ mod tests {
         let mut decoder = FrameDecoder::new();
         let _a = open_test_stream(&commands, "/a", Vec::new()).await;
         read_request_close(&mut server, &mut decoder, 1).await;
-        let mut b = open_test_stream(&commands, "/b", Vec::new()).await;
-        read_request_close(&mut server, &mut decoder, 3).await;
         let frame = Frame::new(1, FLAG_DATA, vec![b'H']).encode().unwrap();
         let (prefix, last) = frame.split_at(frame.len() - 1);
         server.write_all(prefix).await.unwrap();
         tick_probes(5).await;
         assert!(alive.load(Ordering::SeqCst));
+        let mut b = open_test_stream(&commands, "/b", Vec::new()).await;
+        read_request_close(&mut server, &mut decoder, 3).await;
         server.write_all(last).await.unwrap();
         tick_probes(4).await;
         assert!(alive.load(Ordering::SeqCst));
@@ -6072,7 +6072,7 @@ mod tests {
     async fn carrier_keepalive_window_with_no_more_data_expires() {
         let (commands, alive, mut server) = spawn_duplex_carrier(test_keepalive(2), 4096);
         let mut decoder = FrameDecoder::new();
-        let _rx = open_test_stream(&commands, "/credit", Vec::new()).await;
+        let _rx = open_test_stream(&commands, "/credit", vec![1]).await;
         let len = read_request_close(&mut server, &mut decoder, 1).await;
         tick_probes(4).await;
         server
